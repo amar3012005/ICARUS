@@ -899,6 +899,7 @@ async function skillSave(transcript, org, cfg) {
     const store = openStore(cfg, org);
     const zero = new Float32Array(cfg.dim);
     const slotId = store.insertLayered(md, zero, Date.now(), LAYER_SKILL);
+    if (signingEnabled(cfg)) signSlot(slotId, md, cfg, org);
     appendAuditEntry(cfg, org, 'insert', slotId, { source: 'skill-save', sourceFile: `${slug}.md` });
     store.flush();
   } catch (_) {
@@ -1844,7 +1845,9 @@ async function saveStructuredMemory(content, org, cfg, opts = {}) {
       vectorMode = true;
     } catch (_) { /* keep the zero-vector placeholder — same degrade-gracefully rule as saveLocalMemory */ }
   }
-  const slotId = store.insertLayered(JSON.stringify(rec), vec, now.getTime(), LAYER_MEMORY);
+  const storedText = JSON.stringify(rec);
+  const slotId = store.insertLayered(storedText, vec, now.getTime(), LAYER_MEMORY);
+  if (signingEnabled(cfg)) signSlot(slotId, storedText, cfg, org);
   appendAuditEntry(cfg, org, 'insert', slotId, { source: 'save-memory-structured', sourceFile: opts.title || null });
   let edge = null;
   if (opts.relationship && opts.relatedTo) {
@@ -1936,6 +1939,7 @@ async function updateStructuredMemory(memoryId, patch, org, cfg) {
   }
   const now = Date.now();
   const newSlot = store.update(slot, JSON.stringify(merged), vec, now, old.valid_from || now);
+  if (signingEnabled(cfg)) signSlot(newSlot, JSON.stringify(merged), cfg, org);
   // Real gap caught live: native update() removes the OLD slot from the id-index (so findById
   // correctly resolves to the new slot afterward) but does NOT rewrite the old slot's own stored
   // JSON text — it stays "is_latest":true forever, so plain recall()/bm25Search() (which scan
