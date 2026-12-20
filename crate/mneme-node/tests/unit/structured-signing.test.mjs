@@ -2,7 +2,7 @@
 // Real bug: saveStructuredMemory / updateStructuredMemory / skillSave inserted a slot and
 // appended an audit event but never called signSlot(), so `icarus verify` reported them unsigned.
 // Uses the REAL native addon with synthetic data in a throwaway ICARUS_HOME; skips when the
-// addon is not built for this platform.
+// addon is not built for this platform. skillSave needs an LLM, so it is not covered here.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -37,6 +37,14 @@ test('saveStructuredMemory records a valid signature', opts, async () => {
   const sigs = sigLines(cfg, 'sig-org');
   assert.ok(sigs.length >= 1, 'a signature must be recorded for the structured save');
   const v = lib.verifySlot(sigs[sigs.length - 1].slot_id, cfg, 'sig-org');
+  assert.deepEqual({ signed: v.signed, valid: v.valid }, { signed: true, valid: true });
+});
+
+test('updateStructuredMemory signs the new version', opts, async () => {
+  const cfg = cfgFor('c');
+  const saved = await lib.saveStructuredMemory('synthetic fact to update', 'sig-org', cfg, { title: 't', _noScope: true });
+  const upd = await lib.updateStructuredMemory(saved.id, { content: 'synthetic updated fact' }, 'sig-org', cfg);
+  const v = lib.verifySlot(upd.slot, cfg, 'sig-org');
   assert.deepEqual({ signed: v.signed, valid: v.valid }, { signed: true, valid: true });
 });
 
