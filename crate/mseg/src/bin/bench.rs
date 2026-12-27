@@ -19,11 +19,16 @@ use mseg::{Filter, MemoryInput, Segment};
 fn load_f32_matrix(path: &Path, dim: usize) -> Vec<Vec<f32>> {
     let bytes = std::fs::read(path).expect("read matrix");
     let row = dim * 4;
-    assert!(bytes.len() % row == 0, "matrix not a multiple of row size");
+    assert!(
+        bytes.len().is_multiple_of(row),
+        "matrix not a multiple of row size"
+    );
     bytes
         .chunks_exact(row)
         .map(|r| {
-            r.chunks_exact(4)
+            r.as_chunks::<4>()
+                .0
+                .iter()
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect()
         })

@@ -7,7 +7,7 @@ name = "mneme-python"
 description = "Python binding for mneme -- a memory filesystem for AI agents: per-tenant mmap'd vector + temporal + graph store, plus native BM25 lexical search. Same engine and on-disk format the Node binding wraps."
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",

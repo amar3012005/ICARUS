@@ -83,8 +83,8 @@ fn try_lock_exclusive(file: &File) -> Result<()> {
 
 #[cfg(windows)]
 fn unlock(file: &File) {
-    // Keep the call on fs2's cross-platform trait: `std::fs::File::unlock` was added after
-    // ICARUS's Rust 1.77 MSRV and otherwise shadows this trait method on newer toolchains.
+    // Keep the call on fs2's cross-platform trait, matching `try_lock_exclusive` above: the
+    // inherent `std::fs::File::unlock` would otherwise shadow the trait method.
     let _ = fs2::FileExt::unlock(file);
 }
 

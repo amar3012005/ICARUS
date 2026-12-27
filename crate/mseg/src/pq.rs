@@ -20,7 +20,10 @@ fn pick_m(dim: usize) -> usize {
     if dim % 128 == 0 {
         128
     } else {
-        (1..=128).rev().find(|m| dim % m == 0).unwrap_or(1)
+        (1..=128)
+            .rev()
+            .find(|m| dim.is_multiple_of(*m))
+            .unwrap_or(1)
     }
 }
 

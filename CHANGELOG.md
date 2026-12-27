@@ -6,6 +6,23 @@ Notable changes to mneme / the `.amr` format. Pre-1.0: pin a commit or a publish
 The **format is frozen** — the 202-byte slot in `SPEC.md` has not changed a field since the
 RFC, and a spec-lock test enforces it. Entries below are engine, binding and tooling.
 
+## Unreleased
+
+### Breaking
+- Building from source now needs **Rust 1.89+** (was 1.77+).
+- The Python wheel now needs **Python 3.9+** (`abi3-py39`, was 3.8), after the move to pyo3 0.30.
+
+### Changed
+- Updated the Rust and Node dependencies, including fixes for published advisories.
+- No crate is published to crates.io (`publish = false`).
+
+### Added
+- `icarus-crypto` crate with known-answer tests for ML-DSA-65/87 (FIPS 204), ML-KEM-768
+  (FIPS 203), SLH-DSA-SHA2-128s (FIPS 205), AES-256-GCM-SIV and HKDF-SHA-384, run against the
+  public NIST ACVP and Wycheproof vectors. This checks the implementations we depend on against
+  published answers. It is not an audit and not a FIPS validation.
+- CI gate: `cargo deny`, `cargo audit` and `npm audit`.
+
 ## v0.3.98
 
 ### Fixed

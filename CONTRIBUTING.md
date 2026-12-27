@@ -18,23 +18,43 @@ bench/           reproducible benchmarks vs Qdrant on real bge-m3 embeddings
 
 ## Build + test
 
-Requires Rust **1.77+** (stable `core::mem::offset_of!`, used by the spec-lock test) and
-Node **18+**.
+Requires Rust **1.89+** (the floor of the cryptography and storage dependencies), Node
+**18+** (CI uses 20), a C/C++ compiler (usearch builds a C++ core) and, for `cargo test
+--workspace`, Python **3.9+** with its development library (the Python binding links it).
+
+On a clean Linux x86_64 machine (Debian or Ubuntu), with Rust from <https://rustup.rs> and
+Node 20 installed:
 
 ```bash
-cd crate
+sudo apt-get install -y build-essential python3-dev git
+git clone https://github.com/amar3012005/ICARUS.git
+cd ICARUS/crate
+cargo build --workspace --release
 cargo test --workspace
-cargo build --release
 
 cd mneme-node
-npm install
-npm run build
-npm run build:debug
+npm ci
+npm run build        # release native addon + index.d.ts
+npm test             # CLI, TUI, installers
+npm run test:engine  # native shard round trip through the MCP server
 ```
 
-`cargo test --workspace` runs the engine + format tests, including the spec-lock test.
-`npm run build` runs `napi build --release`, producing the native addon + `index.d.ts`; `npm run
-build:debug` is the same but faster and unoptimised.
+`cargo test --workspace` runs the engine + format tests, including the spec-lock test, and the
+known-answer tests in `icarus-crypto`. `npm run build:debug` is the faster, unoptimised build.
+
+## Dependency checks
+
+```bash
+cargo install cargo-deny@0.22.3 cargo-audit@0.23.0 --locked
+cd crate && cargo deny check && cargo audit
+cd mneme-node && npm audit
+```
+
+CI fails on any new finding. One finding is accepted today:
+
+| Finding | Crate | Why it is accepted | Ends when |
+|---|---|---|---|
+| RUSTSEC-2024-0449, unmaintained | `unsafe-libyaml` 0.2.11 | Reached only through `serde_yaml` in `icarus-harness`, which parses the repository's own local policy file. No fixed release exists. It is not part of the memory store or its cryptography. | `icarus-harness` moves to a maintained YAML parser. |
 
 ## The format is a contract
 

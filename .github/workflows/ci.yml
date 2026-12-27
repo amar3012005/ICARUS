@@ -78,6 +78,43 @@ jobs:
       - name: Harness killed-writer recovery
         run: cargo test -p icarus-harness --features test-failpoints --test runtime killed_writer_
 
+  # Known-vulnerability, licence and dependency-source gates. Accepted findings are listed with
+  # their reason in crate/deny.toml and CONTRIBUTING.md; anything new turns this job red.
+  supply-chain:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3,cargo-audit@0.23.0
+
+      - name: cargo deny (advisories, licences, bans, sources)
+        working-directory: crate
+        run: cargo deny check
+
+      - name: cargo audit
+        working-directory: crate
+        run: cargo audit
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: npm audit (Node package)
+        working-directory: crate/mneme-node
+        run: npm audit
+
+      # The collector is private and has no committed lockfile, so resolve one for the audit.
+      - name: npm audit (telemetry collector)
+        working-directory: telemetry
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          npm audit
+
   # The Rust job above protects the storage engine. This one protects everything a USER
   # actually touches: the CLI's argument parsing and exit codes, the TUI's rendering and
   # scrollback, the project-instruction installers that edit files in someone else's

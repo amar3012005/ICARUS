@@ -34,7 +34,7 @@ impl Segment {
             let (ptr, count) = s.edge_overflow();
             let bytes = self.read_edge_bytes(ptr, count as usize * EDGE_WIRE_BYTES)?;
             let mut out = Vec::with_capacity(count as usize);
-            for c in bytes.chunks_exact(EDGE_WIRE_BYTES) {
+            for c in bytes.as_chunks::<EDGE_WIRE_BYTES>().0 {
                 let target = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 out.push((target, c[4], c[5]));
             }

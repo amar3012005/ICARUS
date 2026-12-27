@@ -10,6 +10,7 @@
 export declare function harnessInit(repoRoot: string, agents: Array<string>): string
 export declare function harnessMigrate(repoRoot: string, dryRun: boolean, agents: Array<string>): string
 export declare function harnessDoctor(repoRoot: string): string
+export declare function harnessDoctorTask(repoRoot: string, taskId: string, rebindPath?: string | undefined | null, expectedBranch?: string | undefined | null): string
 /**
  * Read and validate the repository policy in the Rust authority. The Node CLI/MCP layer may
  * display the result, but cannot parse YAML or decide whether an invalid policy is acceptable.
@@ -25,8 +26,7 @@ export declare function harnessRepositoryIdentity(repoRoot: string): string
  * reasons from current files, because current policy can differ from the decision-time state.
  */
 export declare function harnessPolicyExplain(repoRoot: string, denialId: string): string
-export declare function harnessStartTask(repoRoot: string, objective: string, contractJson: string, workspacePath?: string, expectedBranch?: string): string
-export declare function harnessDoctorTask(repoRoot: string, taskId: string, rebindPath?: string, expectedBranch?: string): string
+export declare function harnessStartTask(repoRoot: string, objective: string, contractJson: string, workspacePath?: string | undefined | null, expectedBranch?: string | undefined | null): string
 export declare function harnessTaskStatus(repoRoot: string, taskId: string): string
 export declare function harnessStartReleaseCandidateDogfood(repoRoot: string, releaseId: string): string
 export declare function harnessReleaseCandidateDogfoodReport(repoRoot: string): string

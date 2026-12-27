@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Python binding for mneme -- a memory filesystem for AI agents (per-tenant mmap'd vector + temporal + graph store, plus native BM25 lexical search)."
 
 [lib]
@@ -25,8 +26,8 @@ mneme-bm25 = { path = "../mneme-bm25" }
 # at build time instead (see pyproject.toml's [tool.maturin] features), so workspace-wide cargo
 # commands keep working and only an actual wheel build enables it.
 #
-# abi3-py38: build against Python's stable ABI (3.8+) instead of a specific minor version, so one
-# compiled wheel works across Python 3.8-3.13+ rather than needing a wheel per minor version.
-pyo3 = { version = "0.22", features = ["abi3-py38"] }
+# abi3-py39: build against Python's stable ABI (3.9+) instead of a specific minor version, so one
+# compiled wheel works across Python 3.9-3.13+ rather than needing a wheel per minor version.
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
 
 [build-dependencies]

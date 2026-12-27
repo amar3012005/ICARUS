@@ -95,7 +95,7 @@ pub fn load(path: &Path) -> Result<PqCodebook> {
     let k = u16::from_le_bytes(hdr.k) as usize;
     let dim = u32::from_le_bytes(hdr.dim) as usize;
     let trained_on = u32::from_le_bytes(hdr.trained_on);
-    if m == 0 || dim == 0 || dim % m != 0 {
+    if m == 0 || dim == 0 || !dim.is_multiple_of(m) {
         return Err(MpqError::Corrupt("bad m/dim".into()));
     }
     let n_cent = m * k * (dim / m);
