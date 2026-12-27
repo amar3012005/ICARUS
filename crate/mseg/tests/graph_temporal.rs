@@ -79,3 +79,39 @@ fn bitemporal_time_travel_independent_axes() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].slot_id, id);
 }
+
+#[test]
+fn hops_follow_the_edges_of_a_slot_that_has_spilled() {
+    // Five typed edges do not fit in the slot: it then holds where they are and how many, and
+    // neither of the two numbers is a neighbour. The five are far from the query, and there are
+    // more than 32 records near it, so only the edges can bring them into the results.
+    let dir = tempdir().unwrap();
+    let mut seg = Segment::create(dir.path(), "s", 8).unwrap();
+    let none = [SENTINEL_U32; ADJACENCY_LEN];
+    let others: Vec<u32> = (1..6)
+        .map(|i| {
+            let mut v = vec![0.0f32; 8];
+            v[i] = 1.0;
+            ins(&mut seg, "neighbour", v, none)
+        })
+        .collect();
+    let mut q = vec![0.0f32; 8];
+    q[0] = 1.0;
+    for i in 0..100 {
+        let mut v = q.clone();
+        v[6] = 0.001 * (i + 1) as f32;
+        ins(&mut seg, "near", v, none);
+    }
+    let hub = ins(&mut seg, "hub", q.clone(), none);
+    for &o in &others {
+        seg.add_edge(hub, o, mseg_format::EDGE_MENTIONS, 1).unwrap();
+    }
+    seg.enable_hnsw().unwrap();
+    let hits = seg.recall_with_hops(&q, &Filter::default(), 64, 1).unwrap();
+    let ids: std::collections::HashSet<u32> = hits.iter().map(|h| h.slot_id).collect();
+    assert!(ids.contains(&hub));
+    assert!(
+        others.iter().all(|o| ids.contains(o)),
+        "one hop from the hub reaches all five: {ids:?}"
+    );
+}

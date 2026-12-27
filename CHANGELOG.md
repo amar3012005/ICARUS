@@ -45,6 +45,10 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
 - A crash during `compact` could leave records reading as other records' text, and compacting
   again could destroy the only good copy. Compaction is now committed through a journal and
   finished or discarded on the next open.
+- A saved search index older than the store no longer hides newer records: it is brought up to
+  date when loaded, or rebuilt when it is far behind.
+- A plain store no longer keeps a saved index on disk that a later write made out of date.
+- A record written into a deleted record's slot, with the index loaded, is found by search.
 
 ### Changed
 - Updated the Rust and Node dependencies, including fixes for published advisories.

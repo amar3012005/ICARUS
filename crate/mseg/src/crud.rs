@@ -332,8 +332,17 @@ impl Segment {
             let mut next = Vec::new();
             for &idx in &frontier {
                 let slot = self.slot(idx)?;
-                for a in 0..mseg_format::ADJACENCY_LEN {
-                    let nb = slot.adjacency(a) as usize;
+                // A slot that has spilled holds where its edges are, not the edges.
+                let neighbours: Vec<u32> = if slot.has_flag(flags::EDGE_OVERFLOW) {
+                    let edges = self.slot_edges(idx as u32)?;
+                    edges.into_iter().map(|(target, _, _)| target).collect()
+                } else {
+                    (0..mseg_format::ADJACENCY_LEN)
+                        .map(|a| slot.adjacency(a))
+                        .collect()
+                };
+                for nb in neighbours {
+                    let nb = nb as usize;
                     if nb == SENTINEL_U32 as usize || nb >= n || !seen.insert(nb) {
                         continue;
                     }

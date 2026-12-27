@@ -15,9 +15,10 @@ const testDir = join(here, '..', 'tests', 'engine');
 // only the engine corpus that is meaningful under that restriction. The regular engine job
 // always runs this file too and remains the daemon/cross-agent integration gate.
 const networkIsolated = process.env.ICARUS_TEST_NETWORK_ISOLATED === '1';
+const LOOPBACK = ['mcp-native.test.mjs', 'server.test.mjs', 'skill-save.test.mjs'];
 const tests = readdirSync(testDir)
   .filter((name) => name.endsWith('.test.mjs'))
-  .filter((name) => !networkIsolated || name !== 'mcp-native.test.mjs')
+  .filter((name) => !networkIsolated || !LOOPBACK.includes(name))
   .sort()
   .map((name) => join(testDir, name));
 

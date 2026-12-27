@@ -173,6 +173,30 @@ impl MnswIndex {
             .collect())
     }
 
+    /// Forget the vector of `slot_id`. NOT safe concurrent with `add` or `search` — the caller
+    /// must hold exclusive access.
+    pub fn remove(&self, slot_id: u32) -> Result<()> {
+        self.index
+            .remove(slot_id as u64)
+            .map(|_| ())
+            .map_err(|e| MnswError::Usearch(e.to_string()))
+    }
+
+    /// Copy the vector the index holds for `slot_id` into `out`, which must be `dim` long.
+    /// False when there is none.
+    pub fn vector_into(&self, slot_id: u32, out: &mut [f32]) -> Result<bool> {
+        if out.len() != self.dim {
+            return Err(MnswError::DimMismatch {
+                index: self.dim,
+                got: out.len(),
+            });
+        }
+        self.index
+            .get(slot_id as u64, out)
+            .map(|found| found > 0)
+            .map_err(|e| MnswError::Usearch(e.to_string()))
+    }
+
     /// True if `slot_id` is present.
     pub fn contains(&self, slot_id: u32) -> bool {
         self.index.contains(slot_id as u64)

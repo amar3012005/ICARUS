@@ -54,8 +54,15 @@ pub(crate) struct AsyncIndexer {
 }
 
 /// Apply one add: grow under the write guard, then add under the read guard (concurrent with
-/// searches). A failed add is COUNTED, never silently lost.
+/// searches). A slot that is used again replaces its old vector. A failed add is COUNTED, never
+/// silently lost.
 fn apply_add(index: &Arc<RwLock<MnswIndex>>, failures: &AtomicU64, id: u32, v: &[f32]) {
+    if index.read().expect("index lock").contains(id)
+        && index.write().expect("index lock").remove(id).is_err()
+    {
+        failures.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let need = index.read().expect("index lock").len() + 1;
     ensure_capacity(index, need);
     let g = index.read().expect("index lock");
@@ -74,6 +81,30 @@ impl AsyncIndexer {
     /// background add thread so incremental inserts continue to apply.
     pub fn load(path: &std::path::Path, dim: usize) -> Result<AsyncIndexer> {
         Self::from_index(MnswIndex::load(path, dim).map_err(map_err)?)
+    }
+
+    /// True if the index holds `vector` (in direction) for `slot_id`. A quantized index gives
+    /// back a close copy, hence the margin; a needless "no" only adds the vector again.
+    pub fn holds(&self, slot_id: u32, vector: &[f32], scratch: &mut [f32]) -> bool {
+        let index = self.index.read().expect("index lock");
+        if !matches!(index.vector_into(slot_id, scratch), Ok(true)) {
+            return false;
+        }
+        let (mut dot, mut a, mut b) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in vector.iter().zip(scratch.iter()) {
+            dot += f64::from(x) * f64::from(y);
+            a += f64::from(x) * f64::from(x);
+            b += f64::from(y) * f64::from(y);
+        }
+        if a == 0.0 || b == 0.0 {
+            return a == b;
+        }
+        dot / (a.sqrt() * b.sqrt()) > 0.999
+    }
+
+    /// Put `vector` in the index for `slot_id` now, in the calling thread.
+    pub fn put(&self, slot_id: u32, vector: &[f32]) {
+        apply_add(&self.index, &self.failures, slot_id, vector);
     }
 
     /// Persist the current index to a `.mnsw` file (drains pending async adds first so the saved

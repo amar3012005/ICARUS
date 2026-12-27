@@ -67,6 +67,7 @@ pub struct Segment {
     edg_len: u64,
     capacity: usize,                          // slots the store can hold
     hnsw: Option<crate::index::AsyncIndexer>, // optional async HNSW overlay (P3)
+    graph_on_disk: bool, // a `.mnsw` may be there that matches the files as they are
     pq_cache: Option<mpq::PqCodebook>, // lazily-loaded codebook (P4 ADC recall — pq.rs/crud.rs)
     /// A committed compaction is not finished: slots and files may disagree.
     interrupted: bool,
@@ -249,6 +250,7 @@ impl Segment {
             edg_len,
             capacity,
             hnsw: None,
+            graph_on_disk: true,
             pq_cache: None,
             interrupted: false,
             closed: false,
@@ -534,6 +536,7 @@ impl Segment {
             return Err(MsegError::NoSuchSlot(i as u32));
         }
         let off = SLOT_REGION_OFFSET + i * SLOT_SIZE;
+        self.drop_saved_graph()?;
         self.store.write_slots(off, slot.as_bytes());
         Ok(())
     }
@@ -579,6 +582,7 @@ impl Segment {
         if i >= self.capacity {
             return Err(MsegError::NoSuchSlot(i as u32));
         }
+        self.drop_saved_graph()?;
         let vb = vec_bytes(self.dim);
         let off = i * vb;
         let mut bytes = Zeroizing::new(Vec::with_capacity(vb));
@@ -669,11 +673,32 @@ impl Segment {
         // (minutes at scale). Best-effort: a save failure must not fail the data flush.
         if let Some(ix) = &self.hnsw {
             let mnsw_path = self.dir.join(format!("{}.mnsw", self.name));
-            if let Err(e) = ix.save(&mnsw_path) {
+            let saved = ix.save(&mnsw_path);
+            if let Err(e) = &saved {
                 eprintln!("[mneme] warn: .mnsw save failed ({e}); will rebuild on next open");
+            }
+            self.graph_on_disk = true;
+            if saved.is_err() || self.index_failures() > 0 {
+                self.drop_saved_graph()?;
             }
         }
         Ok(())
+    }
+
+    /// Before a plain segment changes a slot or a vector, the saved graph goes: a later open
+    /// must not take it for the graph of the new records. An encrypted segment drops its graph
+    /// as part of its next commit.
+    fn drop_saved_graph(&mut self) -> Result<()> {
+        if !self.graph_on_disk || !matches!(self.store, Store::Files(_)) {
+            return Ok(());
+        }
+        match std::fs::remove_file(self.dir.join(format!("{}.mnsw", self.name))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => {
+                self.graph_on_disk = false;
+                Ok(())
+            }
+        }
     }
 
     /// Record every slot there is as committed, and stamp the current format.
@@ -736,6 +761,34 @@ impl Segment {
 
     // --- HNSW overlay (P3) -------------------------------------------------------
 
+    /// Give a loaded graph every live record it does not hold as the store has it: a graph can
+    /// be older than the store (saved by an earlier release, or before a crash). False when so
+    /// much is missing that building anew is the better way.
+    fn bring_up_to_date(&self, index: &crate::index::AsyncIndexer) -> Result<bool> {
+        let mut scratch = Zeroizing::new(vec![0.0f32; self.dim]);
+        let mut behind: Vec<usize> = Vec::new();
+        let mut live = 0usize;
+        for idx in 0..self.slot_count() as usize {
+            let slot = self.slot(idx)?;
+            if slot.is_tombstoned() {
+                continue;
+            }
+            live += 1;
+            let vector = Zeroizing::new(self.read_vector(idx)?);
+            if !index.holds(slot.id(), &vector, &mut scratch) {
+                behind.push(idx);
+            }
+        }
+        if behind.len() > live / 4 + 64 {
+            return Ok(false);
+        }
+        for idx in behind {
+            let id = self.slot(idx)?.id();
+            index.put(id, &Zeroizing::new(self.read_vector(idx)?));
+        }
+        Ok(true)
+    }
+
     /// Enable the async HNSW overlay, seeding it with every existing live slot. After this,
     /// `insert` enqueues new vectors for background indexing and `recall` uses HNSW candidates.
     /// Idempotent-ish: re-enabling rebuilds the overlay from the current segment.
@@ -755,8 +808,10 @@ impl Segment {
         };
         match saved {
             Some(Ok(index)) => {
-                self.hnsw = Some(index);
-                return Ok(());
+                if self.bring_up_to_date(&index)? {
+                    self.hnsw = Some(index);
+                    return Ok(());
+                }
             }
             Some(Err(e)) => eprintln!("[mneme] warn: saved graph not loaded ({e}); rebuilding"),
             None => {}
