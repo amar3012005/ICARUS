@@ -55,3 +55,15 @@ test('signing disabled keeps structured save unsigned (explicit opt-out preserve
 });
 
 test.after(() => { rmSync(home, { recursive: true, force: true }); });
+
+import { signingEnabled as _se, signingEnforced as _sf, signSlot as _ss } from '../../cli-lib.js';
+import { test as _t } from 'node:test';
+import _assert from 'node:assert/strict';
+_t('enforce mode overrides disabled and fails closed', () => {
+  const cfg = { dataRoot: '/nonexistent-icarus-root', signing: { disabled: true, enforce: true } };
+  _assert.equal(_sf(cfg), true);
+  _assert.equal(_se(cfg), true);
+  _assert.throws(() => _ss('x', 'y', cfg, 'org'), /signing enforced/);
+  const off = { dataRoot: '/nonexistent', signing: { disabled: true } };
+  _assert.equal(_se(off), false);
+});

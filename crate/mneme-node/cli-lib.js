@@ -159,7 +159,13 @@ function signaturesPath(cfg, org) {
 /** True unless explicitly disabled — signing needs no external key/network (unlike embeddings/
  * llm), so there's no "no key configured" case to gate on; the only way it's off is a person
  * turning it off. */
+function signingEnforced(cfg) {
+  return process.env.ICARUS_SIGNING_ENFORCE === '1' || !!(cfg.signing && cfg.signing.enforce);
+}
+
+/** In enforce mode signing cannot be disabled: `signing.disabled` is ignored. */
 function signingEnabled(cfg) {
+  if (signingEnforced(cfg)) return true;
   return !(cfg.signing && cfg.signing.disabled);
 }
 
@@ -205,6 +211,10 @@ function signSlot(slotId, text, cfg, org) {
     fs.appendFileSync(signaturesPath(cfg, org), line + '\n');
     return true;
   } catch (e) {
+    if (signingEnforced(cfg)) {
+      // Enforce mode is fail-closed: the write is reported as failed, never silently unsigned.
+      throw new Error(`signing enforced: slot ${slotId} could not be signed (${e.message}); memory is stored but UNSIGNED and must be re-signed or removed`);
+    }
     console.error(`icarus: signing slot ${slotId} failed (${e.message}) — memory stored unsigned.`);
     return false;
   }
@@ -2612,7 +2622,7 @@ module.exports = {
   OPENROUTER_KEYCHAIN_SERVICE, DEFAULT_OPENROUTER_SYNTHESIS_MODEL, openRouterApiKey, setOpenRouterApiKey, resolveSynthesisModel, fetchOpenRouterModels, fetchOpenRouterModel,
   selectOpenRouterModels, reasoningForModel, buildGroundedChatRequest, consumeOpenRouterSse, classifyChatFailure, chatWithOpenRouter, createPersonaSkill, selectPersonaSkill, clearPersonaSkill, activePersonaSkill,
   parseClaudeTranscript, SKILLS_DIR, LAYER_MEMORY, LAYER_EVIDENCE, LAYER_COGNITIVE, LAYER_SKILL,
-  signingEnabled, ensureSigningKeys, signSlot, verifySlot, canonicalPayload, SIGN_KEYS_DIR,
+  signingEnabled, signingEnforced, ensureSigningKeys, signSlot, verifySlot, canonicalPayload, SIGN_KEYS_DIR,
   ensureAuditKeys, appendAuditEntry, checkpointAudit, verifyAuditChain,
   hivemindConfigured, hivemindIngestDir, hivemindUploadFile, hivemindPollJob, formatHivemindProgress, attemptHivemindOAuth,
   hivemindFetchDocumentSegments, mirrorHivemindDocumentLocally, isInaccessibleHivemindDuplicate,

@@ -19,7 +19,7 @@ function getMnemeStore() { return require('./index.js').MnemeStore; }
 const {
   HOME, CFG_PATH, loadCfg, saveCfg, statusReport, ingestDir, recallQuery, embeddingsConfigured,
   llmConfigured, skillSave, skillList, parseClaudeTranscript,
-  signingEnabled, verifySlot, checkpointAudit, verifyAuditChain,
+  signingEnabled, signingEnforced, verifySlot, checkpointAudit, verifyAuditChain,
   hivemindConfigured, hivemindIngestDir, formatHivemindProgress, attemptHivemindOAuth,
   DEFAULT_HIVEMIND_AUTH_URL, DEFAULT_HIVEMIND_API_URL,
   ICARUS_VERSION, checkForUpdate, performSelfUpdate, noIngestableFilesReason, HIVEMIND_INGESTABLE_EXTS, pickFolderNative,
@@ -855,7 +855,7 @@ async function cmdStatus(_flags, cfg) {
   console.log(rule());
   console.log(`${c.dim(glyphs.accentBar)} Developer  ${cfg.developer?.signedIn ? c.success('credential stored') : c.dim('not signed in (optional)')}`);
   console.log(`${c.dim(glyphs.accentBar)} HIVEMIND   ${s.hivemindConnected ? c.success('connected') : c.dim('not connected')}`);
-  console.log(`${c.dim(glyphs.accentBar)} Signing    ${signingEnabled(cfg) ? c.success('ML-DSA-65 (FIPS 204), on') : c.dim('disabled')}`);
+  console.log(`${c.dim(glyphs.accentBar)} Signing    ${signingEnabled(cfg) ? c.success(signingEnforced(cfg) ? 'ML-DSA-65 (FIPS 204), enforced (fail-closed)' : 'ML-DSA-65 (FIPS 204), on') : c.dim('disabled')}`);
   console.log(`${c.dim(glyphs.accentBar)} Audit      ${c.success('SLH-DSA-SHA2-128s (FIPS 205), on')} ${c.dim('— icarus audit checkpoint/verify')}`);
   if (!s.shards.length) return console.log(c.dim(`\nno shards yet — run: ${c.command('icarus ingest <dir> --org <name>')}`));
   console.log(`\n${c.system(glyphs.diamond)} ${heading('shards')}`);
