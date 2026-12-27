@@ -1149,7 +1149,11 @@ impl MnemeStore {
         adopt: Option<AdoptChoice>,
     ) -> Result<MigrationReport> {
         let (keys, adopt) = migration_input(old_keys, adopt);
-        Ok(self.shard.plan_migration(&keys, &adopt).map_err(reason)?.into())
+        Ok(self
+            .shard
+            .plan_migration(&keys, &adopt)
+            .map_err(reason)?
+            .into())
     }
 
     /// Sign what a store written by 0.1.x holds. An interrupted run is finished by the next.

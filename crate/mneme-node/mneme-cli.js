@@ -215,6 +215,59 @@ async function cmdHarness(flags, cfg) {
   telemetry.record(HOME, cfg, 'harness_initialized', { agent: flags.agent || 'other', version: ICARUS_VERSION });
 }
 
+const MIGRATE_USAGE = 'usage: icarus migrate store --org <name> [--dry-run] [--adopt <all|superseded|slot,slot,…>] [--old-key <ml-dsa-pk file>]';
+
+function parseAdopt(value) {
+  if (value === undefined) return {};
+  if (value === 'all') return { all: true };
+  if (value === 'superseded') return { superseded: true };
+  const parts = String(value).split(',').map((part) => part.trim()).filter(Boolean);
+  if (!parts.length || !parts.every((part) => /^\d+$/.test(part))) throw new Error(MIGRATE_USAGE);
+  return { slots: parts.map(Number) };
+}
+
+function slotList(slots) {
+  return slots.length > 20 ? `${slots.slice(0, 20).join(', ')}, … (${slots.length})` : slots.join(', ');
+}
+
+/** `icarus migrate store`: sign what a 0.1.x store holds. Only a record whose old signature
+ * verifies is signed; the others are listed and stay held back until a person adopts them. */
+async function cmdMigrateStore(flags, cfg) {
+  const org = flags.org || 'default';
+  if ('adopt' in flags && flags.adopt === undefined) throw new Error(MIGRATE_USAGE);
+  if ('old-key' in flags && flags['old-key'] === undefined) throw new Error(MIGRATE_USAGE);
+  const dryRun = !!flags['dry-run'];
+  const { pending, report, heldBack } = await callOnDisk('migrate_store', {
+    org,
+    options: {
+      dryRun,
+      adopt: parseAdopt(flags.adopt),
+      oldKeyFiles: flags['old-key'] ? [path.resolve(flags['old-key'])] : [],
+    },
+  }, cfg);
+  const will = dryRun ? 'would be ' : '';
+  console.log(`\n${heading(dryRun ? 'Migration plan (nothing was written)' : 'Migration')} ${c.dim(`store "${org}"${pending ? '' : ', already signed'}`)}\n`);
+  console.log(`  ${report.verified} records ${will}signed: their 0.1.x signature verified.`);
+  if (report.deleted) console.log(`  ${report.deleted} deletions ${will}signed.`);
+  if (report.already) console.log(`  ${report.already} slots were signed before.`);
+  if (report.adopted.length) console.log(`  ${report.adopted.length} records ${will}adopted and marked as adopted: slots ${slotList(report.adopted)}.`);
+  const left = report.unsigned.length + report.invalid.length + report.superseded.length;
+  for (const failure of report.unreadable) console.log(err(`slot ${failure.slotId} cannot be read: ${failure.reason}`));
+  if (left) {
+    console.log(`\n  ${c.bold(left)} records ${will}left unsigned and held back from recall and reading:`);
+    // Quoted, so that text from the store cannot drive the terminal.
+    // Old signatures count only during the migration, so afterwards there is no reason to give.
+    for (const row of heldBack) console.log(`    slot ${row.slot}  ${pending ? row.reason : 'not signed'}  ${c.dim(JSON.stringify(row.text))}`);
+    if (left > heldBack.length) console.log(c.dim(`    … and ${left - heldBack.length} more.`));
+    console.log(c.dim(`\n  0.1.x signed a record's text only, never its vector, layer or links. Adopt a record when you know it is yours:`));
+    console.log(c.dim(`    icarus migrate store --org ${org} --adopt <slot,slot|superseded|all>`));
+  } else if (!report.unreadable.length) {
+    console.log(ok(dryRun ? 'every record can be signed.' : 'every record is signed.'));
+  }
+  if (dryRun) console.log(c.dim('\n  Run again without --dry-run to sign.'));
+  else if (pending) console.log(c.dim(`\n  Check it with: icarus verify --org ${org}`));
+}
+
 function cmdMigrate(flags) {
   const requested = flags.agent === 'all'
     ? ['claude', 'codex', 'cursor', 'grok']
@@ -1309,7 +1362,8 @@ async function cmdVerify(flags, cfg) {
   const older = r.legacy ? ' (0.1.x signature: covers the text only)' : '';
   if (r.valid) {
     const by = r.keyId ? ` ${r.alg || ''} key ${r.keyId}`.replace('  ', ' ') : '';
-    return console.log(ok(`${where}: signature valid${r.deleted ? ', signed deletion' : ''}.${by ? c.dim(` Signed with${by}.`) : ''}${older}`));
+    const adopted = r.adopted ? ' Adopted at migration: unchanged since then, its origin is not proven.' : '';
+    return console.log(ok(`${where}: signature valid${r.deleted ? ', signed deletion' : ''}.${by ? c.dim(` Signed with${by}.`) : ''}${adopted}${older}`));
   }
   console.log(err(`${where}: signature ${c.bold('INVALID')}: ${r.reason || 'the content does not match what was signed'}.${older}`));
   process.exitCode = 2;
@@ -1342,13 +1396,16 @@ async function verifyWholeStore(org, cfg, anchorFile) {
   const r = await callOnDisk('verify_store', { org }, cfg);
   if (r.storeError) console.log(err(`store "${c.path(org)}": ${r.storeError}`));
   for (const f of r.failures) console.log(err(`slot ${c.path(f.slotId)}: ${f.reason}`));
-  console.log(`${r.verified} verified, ${r.deleted} signed deletions, ${r.unsigned.length} unsigned, ${r.failures.length} failed.`);
-  if (r.legacy) console.log(c.dim('This store was written by 0.1.x: it can be read, not written, until it is migrated.'));
+  const adopted = r.adopted ? ` (${r.adopted} adopted at migration, not proven)` : '';
+  console.log(`${r.verified} verified${adopted}, ${r.deleted} signed deletions, ${r.unsigned.length} unsigned, ${r.failures.length} failed.`);
+  if (r.legacy) console.log(c.dim(`This store was written by 0.1.x: it can be read, not written, until it is migrated: icarus migrate store --org ${org}`));
+  else if (r.unsigned.length) console.log(c.dim(`Unsigned records are held back from recall. See them with: icarus migrate store --org ${org} --dry-run`));
   if (r.audit) printAudit(org, r.audit);
   let rolledBack = 0;
   if (!r.legacy) {
     rolledBack = printRollback(org, r.rollback);
-    if (anchor) {
+    // A store that cannot be read cannot be held against an anchor; the verdict stays "altered".
+    if (anchor && !r.storeError) {
       const given = await callOnDisk('anchor_check', { org, anchor }, cfg);
       console.log(c.dim(`  against ${anchorFile}:`));
       rolledBack = printRollback(org, given) || rolledBack;
@@ -1694,7 +1751,11 @@ async function main() {
         break;
       }
       case 'harness': await cmdHarness(flags, cfg); break;
-      case 'migrate': cmdMigrate(flags); break;
+      case 'migrate':
+        if (flags._[0] === 'store') await cmdMigrateStore(flags, cfg);
+        else if (flags._[0] === undefined && !flags.org) cmdMigrate(flags);
+        else throw new Error(`${MIGRATE_USAGE}\n       icarus migrate [--dry-run] [--agent <name>] [--repo <dir>]   (harness files)`);
+        break;
       case 'doctor': cmdDoctor(flags); break;
       case 'policy': cmdPolicy(flags); break;
       case 'task': cmdTask(flags); break;
@@ -1827,6 +1888,8 @@ async function main() {
                                         manifest/policy/schemas plus ignored runtime state. No LLM
                                         calls are made; existing graph data is copied safely.
   icarus migrate [--dry-run] [--agent claude|codex|cursor|grok|all] [--repo <dir>]
+  icarus migrate store --org <name> [--dry-run] [--adopt <all|superseded|slots>] [--old-key <file>]
+                                        sign a store written by 0.1.x (see also: icarus verify)
                                         inspect or explicitly migrate v0.3 harness metadata and
                                         legacy graph placement. Never rewrites .amr shards.
   icarus doctor [--repo <dir>]          verify the harness manifest, runtime, event integrity,

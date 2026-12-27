@@ -184,7 +184,38 @@ export interface SlotCheck {
   generation?: number
   /** The slot holds a signed deletion. */
   deleted: boolean
+  /**
+   * A person accepted this record at migration: its signature proves it has not changed
+   * since then, not where it came from.
+   */
+  adopted: boolean
   reason?: string
+}
+/** Records a person accepts at migration although 0.1.x left no valid signature for them. */
+export interface AdoptChoice {
+  /** Every record that could not be proven. */
+  all?: boolean
+  /** Records whose 0.1.x signature holds for an earlier text of the record. */
+  superseded?: boolean
+  slots?: Array<number>
+}
+/** What a migration from 0.1.x signed, or would sign. */
+export interface MigrationReport {
+  /** Records whose 0.1.x signature verified. */
+  verified: number
+  /** Deleted slots, given a signed deletion. */
+  deleted: number
+  /** Slots signed by an earlier run. */
+  already: number
+  /** Signed because the caller asked, marked as adopted. */
+  adopted: Array<number>
+  /** Without a 0.1.x signature: left unsigned and held back. */
+  unsigned: Array<number>
+  /** With a 0.1.x signature that does not verify: left unsigned and held back. */
+  invalid: Array<number>
+  /** Signed by 0.1.x with another text than they hold now: left unsigned and held back. */
+  superseded: Array<number>
+  unreadable: Array<SlotFailure>
 }
 export interface SlotFailure {
   slotId: number
@@ -195,6 +226,8 @@ export interface StoreCheck {
   ok: boolean
   verified: number
   deleted: number
+  /** How many of the verified records were adopted at migration, not proven. */
+  adopted: number
   unsigned: Array<number>
   failures: Array<SlotFailure>
   storeError?: string
@@ -273,6 +306,23 @@ export declare class MnemeStore {
   verifySlot(slotId: number): SlotCheck
   /** True for a store written by 0.1.x: no signed ledger yet, so it opens for reading only. */
   isLegacy(): boolean
+  /** True when a migration was started and did not finish. */
+  isMigrating(): boolean
+  /**
+   * What `migrate()` would sign. Nothing is written. `old_keys` are 0.1.x public keys
+   * (the file `ml-dsa-pk`) beside the one the key vault holds.
+   */
+  planMigration(oldKeys?: Array<Buffer> | undefined | null, adopt?: AdoptChoice | undefined | null): MigrationReport
+  /**
+   * Sign what a store written by 0.1.x holds. An interrupted run is finished by the next.
+   * Run it again to adopt records left out before.
+   */
+  migrate(oldKeys?: Array<Buffer> | undefined | null, adopt?: AdoptChoice | undefined | null): MigrationReport
+  /**
+   * The text of a record whether it is signed or not, to show a person who decides about
+   * adopting it. Every other read holds unsigned records back.
+   */
+  inspectSlot(slotId: number): string
   /** Name the program that writes, for the audit log: one of `audit_sources()`. */
   setAuditSource(source: string): void
   /**

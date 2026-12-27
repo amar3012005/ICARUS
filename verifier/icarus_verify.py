@@ -874,6 +874,11 @@ def verify_store(folder, tenant, vault, report):
             )
         raise Unreadable(f"there is no ICARUS store in {folder}")
     path = lambda name: os.path.join(folder, name)
+    for left in ("shard.txt.compact", "shard.edg.compact"):
+        if there(left):
+            report.failures.append(
+                f"a compaction by an earlier ICARUS was interrupted and left {left}: ICARUS refuses to open this store"
+            )
     ledger = read_file(path("shard.ledger"))
     header = log_header(ledger, b"ICLEDGR2")
     if header is None:

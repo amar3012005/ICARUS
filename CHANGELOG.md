@@ -26,7 +26,10 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
   was rolled back to an earlier state.
 - The `reason` of the MCP delete tool is accepted and no longer stored: the signed audit log takes
   no free text.
-- The local daemon speaks protocol 5: with a passphrase vault, a write through it needs the
+- **A store written by 0.1.x is read-only until it is migrated** with
+  `icarus migrate store --org <name>`. Records whose old signature does not verify are then held
+  back from every read until a person adopts them.
+- The local daemon speaks protocol 6: with a passphrase vault, a write through it needs the
   passphrase from the caller. A running older daemon is replaced automatically.
 - Audit checkpoints are signed with SLH-DSA-SHA2-256s (was 128s).
 - The Node addon no longer exports functions that hand out or accept raw secret keys.
@@ -43,6 +46,8 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
 - No crate is published to crates.io (`publish = false`).
 
 ### Added
+- `icarus migrate store`: signs the records of a 0.1.x store whose old signature verifies, lists
+  the rest, and can be run again after an interruption (`--dry-run`, `--adopt`, `--old-key`).
 - `crate/icarus-ledger`: signature over the whole record, made before the change is committed,
   with a write log that finishes or discards an interrupted write on the next open.
 - `icarus verify` without a slot id checks the whole store; `verify_slot` / `verify_all` in the

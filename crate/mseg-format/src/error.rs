@@ -62,7 +62,7 @@ impl fmt::Display for MsegError {
             MsegError::Unsigned(id) => write!(
                 f,
                 "slot {id} is not signed: it is held back until a person adopts it \
-                 (icarus migrate --adopt {id})"
+                 (icarus migrate store --org <name> --adopt {id})"
             ),
             MsegError::InvalidOrgId(s) => write!(f, "invalid org_id: {s:?}"),
             MsegError::ShardLocked => write!(f, "shard is locked by another process"),

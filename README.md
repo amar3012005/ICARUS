@@ -50,6 +50,18 @@ Keep the root fingerprint somewhere else and set `ICARUS_ROOT_FINGERPRINT` to it
 swapped for another one is then refused. Without that pin a swapped vault is not detected.
 If the passphrase or key is lost, existing signatures still verify, but nothing new can be signed.
 
+**Coming from 0.1.x?** Your store stays readable, and accepts writes again after a one-time
+migration:
+
+```bash
+icarus init                                  # once
+icarus migrate store --org acme --dry-run    # what would be signed, and what would be held back
+icarus migrate store --org acme
+```
+
+Only records whose old signature verifies are signed. The others are listed and kept out of recall
+until you adopt them ([details](SECURITY.md#stores-written-by-01x)).
+
 `icarus verify` exits with 2 when something was altered and 3 when the store was rolled back. To
 check a store without trusting ICARUS itself, `verifier/icarus_verify.py` does it with Python's
 standard library only ([details](SECURITY.md#checking-a-store-without-icarus)).

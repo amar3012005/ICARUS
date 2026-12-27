@@ -30,8 +30,24 @@ written and flushed to `shard.ledger` through the write log `shard.wal` before t
 so a crash does not leave an unsigned record behind. `icarus verify --org <name>` checks the whole
 store and exits with code 2 when anything does not match.
 
-Records written by 0.1.x keep their old, narrower signatures (text and slot number only) until the
-store is migrated.
+### Stores written by 0.1.x
+
+0.1.x signed a record's text and slot number only, kept in `signatures.jsonl`. Such a store can be
+read, but not written, until a person runs `icarus migrate store --org <name>` (`--dry-run` shows
+the plan and writes nothing):
+
+- **Only a record whose old signature verifies is signed** with the new, full signature.
+- A record with no old signature, a bad one, or one over an earlier text of that slot is **listed,
+  left unsigned and held back**: recall and every read refuse it. Nothing is deleted.
+- A person can take such records over with `--adopt <slots|superseded|all>`. They are signed with a
+  permanent, signed "adopted" mark that `icarus verify` reports: they are unchanged since the
+  adoption, and their origin is not proven.
+- What the old signature never covered (vector, layer, times, links) is signed as it is found. A
+  change to those made before the migration cannot be detected.
+- The old public key is the one in `~/.icarus/keys`; for a store from another machine pass its
+  `ml-dsa-pk` with `--old-key <file>`. Old signatures count only during the migration.
+- An interrupted migration (`migration.pending` is in the store folder) is finished by running the
+  same command again. `signatures.jsonl` and `audit.jsonl` are left as they were.
 
 - Secret signing keys are stored only encrypted, in a key vault made by `icarus init`: data
   keys and signing seeds are sealed with AES-256-GCM-SIV under a key that comes from the OS key

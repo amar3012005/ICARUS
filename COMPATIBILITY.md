@@ -37,7 +37,8 @@ One directory per tenant under `<dataRoot>/<org>/`. Observed file set:
 | `audit.log` | `crate/icarus-ledger` | Since 0.2.0: one signed, chained entry per committed write. A store without it does not verify. |
 | `audit.checkpoints` | `crate/icarus-ledger` | Since 0.2.0: SLH-DSA signatures over the head of `audit.log`. |
 | `shard.compaction` | `crate/mseg` | Since 0.2.0: journal of a committed compaction, there only until it is finished. With `shard.txt.next` and `shard.edg.next`, do not delete it: the next open finishes the work. |
-| `signatures.jsonl` | Node layer | 0.1.x only: per-slot ML-DSA-65 signatures over slot and text. Read, no longer written. |
+| `migration.pending` | `crate/icarus-ledger` | Since 0.2.0: there only while `icarus migrate store` has not finished. Run it again to finish. |
+| `signatures.jsonl` | Node layer | 0.1.x only: per-slot ML-DSA-65 signatures over slot and text. Read by the migration, never written. |
 
 Notes that are part of the baseline, not incidental:
 

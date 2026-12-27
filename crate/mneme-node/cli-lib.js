@@ -192,13 +192,47 @@ function verifySlot(slotId, cfg, org) {
   if (check.status === 'failed') return { signed: true, valid: false, reason: check.reason };
   return {
     signed: true, valid: true, keyId: check.keyId, alg: check.alg,
-    generation: check.generation, deleted: check.deleted,
+    generation: check.generation, deleted: check.deleted, adopted: check.adopted,
   };
 }
 
 /** Check every record of one org's store. */
 function verifyStore(cfg, org) {
   return openStore(cfg, org).verifyAll();
+}
+
+// Migration of a store written by 0.1.x. The engine decides what an old signature proves; this
+// file only reads the files a person names and hands them over.
+const OLD_PUBLIC_KEY_BYTES = 1952; // ML-DSA-65, the file `ml-dsa-pk` that 0.1.x wrote
+
+function readOldKey(file) {
+  let key;
+  try { key = fs.readFileSync(file); } catch (e) { throw new Error(`cannot read the old public key: ${e.message}`); }
+  if (key.length !== OLD_PUBLIC_KEY_BYTES) {
+    throw new Error(`${file} is not a 0.1.x public key: the file ml-dsa-pk holds ${OLD_PUBLIC_KEY_BYTES} bytes, this one ${key.length}`);
+  }
+  return key;
+}
+
+/** The records the engine left unsigned, with the start of their text so a person can decide. */
+function heldBack(store, report, limit = 20) {
+  const why = [
+    ...report.unsigned.map((slot) => [slot, 'no 0.1.x signature']),
+    ...report.invalid.map((slot) => [slot, 'its 0.1.x signature does not verify']),
+    ...report.superseded.map((slot) => [slot, '0.1.x signed an earlier text']),
+  ].sort((a, b) => a[0] - b[0]);
+  return why.slice(0, limit).map(([slot, reason]) => ({ slot, reason, text: store.inspectSlot(slot).slice(0, 80) }));
+}
+
+/** `options`: `dryRun`, `oldKeyFiles`, `adopt` ({ all, superseded, slots }). */
+function migrateStore(cfg, org, options = {}) {
+  const oldKeys = (options.oldKeyFiles || []).map(readOldKey);
+  const adopt = options.adopt || {};
+  if (!options.dryRun) requireSigner(cfg, org);
+  const store = openStore(cfg, org);
+  const pending = store.isLegacy() || store.isMigrating();
+  const report = options.dryRun ? store.planMigration(oldKeys, adopt) : store.migrate(oldKeys, adopt);
+  return { pending, report, heldBack: heldBack(store, report) };
 }
 
 // The audit log. The engine writes one signed, hash-chained entry for every write, checks it
@@ -2513,7 +2547,7 @@ module.exports = {
   parseClaudeTranscript, SKILLS_DIR, LAYER_MEMORY, LAYER_EVIDENCE, LAYER_COGNITIVE, LAYER_SKILL,
   requireSigner, verifySlot, verifyStore, SIGN_KEYS_DIR,
   setAuditSource, auditSource, withAuditSource, auditVerify, auditList, auditCheckpoint,
-  anchorExport, anchorCheck, anchorAccept,
+  anchorExport, anchorCheck, anchorAccept, migrateStore,
   hivemindConfigured, hivemindIngestDir, hivemindUploadFile, hivemindPollJob, formatHivemindProgress, attemptHivemindOAuth,
   hivemindFetchDocumentSegments, mirrorHivemindDocumentLocally, isInaccessibleHivemindDuplicate,
   DEFAULT_HIVEMIND_AUTH_URL, DEFAULT_HIVEMIND_API_URL,

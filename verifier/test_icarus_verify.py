@@ -294,6 +294,10 @@ class Stores(unittest.TestCase):
                 code, out = self.verify()
                 self.assertEqual(code, 0, out)
 
+    def test_a_leftover_of_an_old_compaction_is_reported(self):
+        self.write("shard.txt.compact", b"half written")
+        self.expect(v.TAMPERED, "shard.txt.compact")
+
     def test_a_damaged_compaction_journal_is_refused(self):
         self.stage_compaction()
         data = self.read("shard.compaction")

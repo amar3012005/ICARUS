@@ -48,7 +48,7 @@ impl fmt::Display for Error {
             Self::NeedsMigration => write!(
                 f,
                 "{}: this store was written by an earlier ICARUS and is not migrated yet. It can \
-                 be read; before it can be written, run: icarus migrate",
+                 be read; before it can be written, run: icarus migrate store --org <name>",
                 self.code()
             ),
             Self::StoreTampered(m)

@@ -32,6 +32,7 @@ const {
   anchorExport,
   anchorCheck,
   anchorAccept,
+  migrateStore,
 } = require('./cli-lib.js');
 const keys = require('./keys.js');
 const { WRITE_OPERATIONS, daemonProof, daemonToken } = require('./daemon-client.js');
@@ -80,6 +81,8 @@ async function executeMemoryOperation(operation, args = {}, cfg) {
     case 'anchor_export': return anchorExport(cfg, org);
     case 'anchor_check': return anchorCheck(cfg, org, args.anchor);
     case 'anchor_accept': return anchorAccept(cfg, org);
+    // Run in the calling process (callOnDisk), where a passphrase can be asked for.
+    case 'migrate_store': return migrateStore(cfg, org, args.options || {});
     case 'rich_org_stats': return richOrgStats(org, cfg);
     case 'delete_org': return deleteOrgShard(cfg, org);
     case 'ingest': return ingestDir(args.dir, org, cfg);
