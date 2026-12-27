@@ -23,12 +23,15 @@ const {
   richOrgStats,
   deleteOrgShard,
   verifySlot,
+  verifyStore,
 } = require('./cli-lib.js');
+const keys = require('./keys.js');
+const { WRITE_OPERATIONS, daemonProof, daemonToken } = require('./daemon-client.js');
 
 // Bump only when the daemon RPC contract changes incompatibly.  A CLI must never reuse an
 // older daemon simply because its /health endpoint answers: old daemons may ignore the
 // repository-scoped cfg sent over RPC and silently route a save to a different shard.
-const DAEMON_PROTOCOL = 4;
+const DAEMON_PROTOCOL = 5;
 
 const DEFAULT_PORT = Number(process.env.ICARUS_DAEMON_PORT || 8137);
 
@@ -41,16 +44,12 @@ function paths(cfg) {
   };
 }
 
-function daemonTokenPath() { return path.join(HOME, 'daemon.token'); }
-function daemonToken() {
-  try { return fs.readFileSync(daemonTokenPath(), 'utf8').trim(); } catch (_) { return ''; }
-}
-
 const writeTails = new Map();
 function serializeWrite(org, operation) {
   const prior = writeTails.get(org) || Promise.resolve();
-  const next = prior.catch(() => {}).then(operation);
-  const tail = next.finally(() => {
+  const next = prior.then(operation);
+  // The queue only waits for the write to end. Its failure belongs to the caller of `next`.
+  const tail = next.catch(() => {}).then(() => {
     if (writeTails.get(org) === tail) writeTails.delete(org);
   });
   writeTails.set(org, tail);
@@ -58,15 +57,12 @@ function serializeWrite(org, operation) {
 }
 
 function opOrg(args) { return args.org || 'default'; }
-function isWriteOperation(operation) {
-  return new Set(['ingest', 'ingest_hivemind', 'save_raw', 'save_intelligent', 'save_structured', 'update_structured', 'delete_structured', 'delete_org', 'train_pq', 'compact']).has(operation);
-}
-
 async function executeMemoryOperation(operation, args = {}, cfg) {
   const org = opOrg(args);
   switch (operation) {
     case 'status': return statusReport(cfg);
     case 'verify_slot': return verifySlot(args.slot_id, cfg, org);
+    case 'verify_store': return verifyStore(cfg, org);
     case 'rich_org_stats': return richOrgStats(org, cfg);
     case 'delete_org': return deleteOrgShard(cfg, org);
     case 'ingest': return ingestDir(args.dir, org, cfg);
@@ -133,8 +129,18 @@ function createServer(cfg) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      const expectedToken = daemonToken();
-      if (expectedToken && req.headers['x-icarus-daemon-token'] !== expectedToken) {
+      const expectedToken = daemonToken(); // read each time; made if it is not there
+      // Open to anyone on this machine, and tells them nothing: it shows a client that this
+      // process can read the token, before the client sends it anything.
+      if (req.method === 'GET' && url.pathname === '/hello') {
+        const nonce = url.searchParams.get('nonce') || '';
+        if (!/^[0-9a-f]{32}$/.test(nonce)) return send(res, 400, { error: 'nonce is required' });
+        return send(res, 200, {
+          service: 'icarus-daemon', pid: process.pid, protocol: DAEMON_PROTOCOL, version: ICARUS_VERSION,
+          proof: daemonProof(expectedToken, req.socket.localPort, nonce),
+        });
+      }
+      if (req.headers['x-icarus-daemon-token'] !== expectedToken) {
         return send(res, 401, { error: 'unauthorized local ICARUS daemon client' });
       }
       if (req.method === 'GET' && url.pathname === '/health') {
@@ -148,11 +154,13 @@ function createServer(cfg) {
         return;
       }
       if (req.method === 'POST' && url.pathname === '/rpc') {
-        const { operation, args, cfg: requestCfg } = await readJsonBody(req);
+        const { operation, args, cfg: requestCfg, auth } = await readJsonBody(req);
         if (!operation || typeof operation !== 'string') return send(res, 400, { error: 'operation is required' });
         const activeCfg = requestCfg && typeof requestCfg === 'object' ? requestCfg : cfg;
         const run = () => executeMemoryOperation(operation, args || {}, activeCfg);
-        const value = isWriteOperation(operation) ? await serializeWrite(opOrg(args || {}), run) : await run();
+        const value = WRITE_OPERATIONS.has(operation)
+          ? await serializeWrite(opOrg(args || {}), () => keys.asCaller(activeCfg, auth, run))
+          : await run();
         return send(res, 200, { value });
       }
       if (req.method === 'GET' && url.pathname === '/status') {
@@ -191,6 +199,9 @@ function createServer(cfg) {
 /** Foreground: what `start` actually spawns detached. Never call this directly if you want a
  * background daemon — use start(). */
 function run(port) {
+  // This process writes for others: it keeps no passphrase and asks each writer for theirs.
+  delete process.env.ICARUS_PASSPHRASE;
+  keys.serveCallers();
   const cfg = loadCfg();
   const server = createServer(cfg);
   const p = paths(cfg);
@@ -236,9 +247,12 @@ async function start(flags) {
   const log = fs.openSync(p.logFile, 'a');
   const { daemonCommand } = require('./daemon-client.js');
   const [cmd, args] = daemonCommand(port);
+  const env = { ...process.env };
+  delete env.ICARUS_PASSPHRASE; // a background process never holds the passphrase
   const child = spawn(cmd, args, {
     detached: true,
     stdio: ['ignore', log, log],
+    env,
   });
   child.unref();
   fs.writeFileSync(p.pidFile, String(child.pid));

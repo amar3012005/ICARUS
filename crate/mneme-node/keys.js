@@ -2,6 +2,7 @@
 // Keys. Everything secret happens in the native vault (crate/icarus-crypto): this file only says
 // where the vault lives, keeps one opened handle per process, and decides whether it may ask for
 // a passphrase. No key and no passphrase is ever held as a JavaScript string here.
+const { AsyncLocalStorage } = require('async_hooks');
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -21,7 +22,46 @@ let mayPrompt = false;
 function allowPrompt(value) { mayPrompt = !!value; }
 
 let handle = null;
-function forget() { handle = null; }
+let handleProof = null;
+let handleStamp = null;
+function forget() { handle = null; handleProof = null; handleStamp = null; }
+/** Changes when another process re-wraps or rotates: then an old passphrase must not be accepted. */
+function vaultStamp() {
+  try {
+    const s = fs.statSync(VAULT_PATH);
+    return `${s.ino}:${s.size}:${s.mtimeMs}`;
+  } catch (_) { return null; }
+}
+
+// In a process that writes for others (the daemon) a passphrase vault signs only inside a call that
+// presented the passphrase. An unlocked handle alone is not enough.
+let servesCallers = false;
+const provenCall = new AsyncLocalStorage();
+function serveCallers() { servesCallers = true; }
+
+/** Run `operation` for a caller. With a passphrase vault the caller's passphrase is checked by the
+ * vault itself the first time, and against that one afterwards. It is not kept. */
+function asCaller(cfg, passphrase, operation) {
+  if (status()?.source !== 'passphrase') return operation();
+  if (!passphrase) {
+    throw new Error('ICARUS_VAULT_LOCKED: writing needs the passphrase with each request. Set ICARUS_PASSPHRASE, or run in a terminal to be asked.');
+  }
+  const proof = crypto.createHash('sha256').update(passphrase).digest();
+  if (!handle || !handleProof || handleStamp !== vaultStamp() || !crypto.timingSafeEqual(proof, handleProof)) {
+    const before = process.env.ICARUS_PASSPHRASE;
+    process.env.ICARUS_PASSPHRASE = passphrase;
+    try {
+      const opened = native().KeyVault.open(KEYS_DIR, apartFrom(cfg), false);
+      handle = opened;
+      handleProof = proof;
+      handleStamp = vaultStamp();
+    } finally {
+      if (before === undefined) delete process.env.ICARUS_PASSPHRASE;
+      else process.env.ICARUS_PASSPHRASE = before;
+    }
+  }
+  return provenCall.run(true, operation);
+}
 
 function exists() { return fs.existsSync(VAULT_PATH); }
 
@@ -55,6 +95,9 @@ function status() {
 }
 
 function unlock(cfg) {
+  if (servesCallers && !provenCall.getStore() && status()?.source === 'passphrase') {
+    throw new Error('ICARUS_VAULT_LOCKED: writing needs the passphrase with each request.');
+  }
   if (!handle) handle = native().KeyVault.open(KEYS_DIR, apartFrom(cfg), mayPrompt);
   return handle;
 }
@@ -119,5 +162,5 @@ function needsPassphrase() {
 module.exports = {
   HOME, KEYS_DIR, KEY_SOURCES, allowPrompt, exists, init, status, unlock, forget,
   keychainSupported, recommendedSource, defaultKeyFile, requireSigner, signRecord,
-  signCheckpoint, verifyRecord, verifyCheckpoint, rotate, rewrap, needsPassphrase,
+  signCheckpoint, verifyRecord, verifyCheckpoint, rotate, rewrap, needsPassphrase, serveCallers, asCaller,
 };

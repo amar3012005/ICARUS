@@ -18,11 +18,14 @@
 // clippy interaction.
 #![allow(clippy::useless_conversion)]
 
+use icarus_crypto::vault::{self, Credentials, NewSource};
+use icarus_ledger::{EnvSigner, KeyLocation, SignedShard, SlotStatus};
 use mneme_bm25::{bm25_search, Bm25Doc, Bm25Params};
-use mseg::{Filter as MsegFilter, MemoryInput, Shard};
+use mseg::{Filter as MsegFilter, MemoryInput};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyModule;
+use pyo3::types::{PyDict, PyModule};
+use zeroize::Zeroizing;
 
 /// Map the engine's error type to a Python exception with the real message, not a generic one --
 /// a caller debugging "why did my insert fail" needs the engine's own words (dimension mismatch,
@@ -64,18 +67,80 @@ impl MnemeHit {
 /// same rule that applies there.
 #[pyclass]
 pub struct MnemeStore {
-    shard: Shard,
+    shard: SignedShard,
+    signer: EnvSigner,
     dim: usize,
 }
 
 #[pymethods]
 impl MnemeStore {
     /// Open (or create) the shard for `org_id` under `data_root` with embedding dimension `dim`.
+    ///
+    /// Every write is signed with the tenant's key from the vault in `key_dir` (default:
+    /// `$ICARUS_HOME/keys`, else `~/.icarus/keys`), created with `icarus init`. A passphrase is
+    /// read from `ICARUS_PASSPHRASE`. Reading needs no secret.
     #[new]
-    fn open(data_root: String, org_id: String, dim: usize) -> PyResult<Self> {
-        let shard =
-            Shard::open(std::path::Path::new(&data_root), &org_id, dim).map_err(to_py_err)?;
-        Ok(MnemeStore { shard, dim })
+    #[pyo3(signature = (data_root, org_id, dim, key_dir=None))]
+    fn open(
+        data_root: String,
+        org_id: String,
+        dim: usize,
+        key_dir: Option<String>,
+    ) -> PyResult<Self> {
+        let data_root = std::path::PathBuf::from(data_root);
+        let keys = match key_dir {
+            Some(dir) => KeyLocation {
+                dir: dir.into(),
+                pin: std::env::var("ICARUS_ROOT_FINGERPRINT")
+                    .ok()
+                    .filter(|v| !v.is_empty()),
+            },
+            None => KeyLocation::from_env().map_err(to_py_err)?,
+        };
+        let signer = EnvSigner::new(keys.clone(), &data_root);
+        let shard = SignedShard::open(&data_root, &org_id, dim, keys).map_err(to_py_err)?;
+        Ok(MnemeStore { shard, signer, dim })
+    }
+
+    /// Check one slot's content and signature. Returns a dict with `status` (`verified`,
+    /// `unsigned` or `failed`) and, when known, `key_id`, `alg`, `generation`, `deleted` and
+    /// `reason`.
+    fn verify_slot<'py>(&mut self, py: Python<'py>, slot_id: u32) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        match self.shard.verify_slot(slot_id).map_err(to_py_err)? {
+            SlotStatus::Verified {
+                key_id,
+                alg,
+                generation,
+                deleted,
+            } => {
+                out.set_item("status", "verified")?;
+                out.set_item("key_id", key_id)?;
+                out.set_item("alg", alg.name())?;
+                out.set_item("generation", generation)?;
+                out.set_item("deleted", deleted)?;
+            }
+            SlotStatus::Unsigned => out.set_item("status", "unsigned")?,
+            SlotStatus::Failed(why) => {
+                out.set_item("status", "failed")?;
+                out.set_item("reason", why)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Check every slot against the signature ledger.
+    fn verify_all<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let report = self.shard.verify_all().map_err(to_py_err)?;
+        let out = PyDict::new(py);
+        out.set_item("ok", report.ok())?;
+        out.set_item("verified", report.verified)?;
+        out.set_item("deleted", report.deleted)?;
+        out.set_item("unsigned", report.unsigned)?;
+        out.set_item("failures", report.failures)?;
+        out.set_item("store_error", report.store_error)?;
+        out.set_item("legacy", report.legacy)?;
+        Ok(out)
     }
 
     /// Insert a memory (text + embedding). `valid_from` is nanoseconds since epoch (0 =
@@ -90,7 +155,7 @@ impl MnemeStore {
         }
         let mut m = MemoryInput::new(text, vector);
         m.valid_from = valid_from;
-        self.shard.segment().insert(m).map_err(to_py_err)
+        self.shard.insert(&mut self.signer, m).map_err(to_py_err)
     }
 
     /// Insert tagged with a layer (0=memory, 1=evidence, 2=cognitive). Lets one shard hold all
@@ -112,13 +177,13 @@ impl MnemeStore {
         let mut m = MemoryInput::new(text, vector);
         m.valid_from = valid_from;
         m.layer = layer;
-        self.shard.segment().insert(m).map_err(to_py_err)
+        self.shard.insert(&mut self.signer, m).map_err(to_py_err)
     }
 
     /// Build the HNSW overlay over current vectors (call after a bulk load). Below the overlay,
     /// recall is exact brute force.
     fn enable_hnsw(&mut self) -> PyResult<()> {
-        self.shard.segment().enable_hnsw().map_err(to_py_err)
+        self.shard.enable_hnsw().map_err(to_py_err)
     }
 
     /// Train this shard's PQ (Product Quantization) codebook and encode every live vector into
@@ -135,27 +200,26 @@ impl MnemeStore {
     /// shards you rebuild often (dev/test, small orgs). Measure your own shard size before
     /// choosing this over `enable_hnsw()` at real scale.
     fn train_pq(&mut self, seed: u64) -> PyResult<()> {
-        self.shard.segment().train_pq(seed).map_err(to_py_err)?;
+        self.shard.train_pq(seed).map_err(to_py_err)?;
         Ok(())
     }
 
     /// True if `train_pq()` has run at least once for this shard.
     fn pq_trained(&mut self) -> bool {
-        self.shard.segment().pq_trained()
+        self.shard.pq_trained()
     }
 
     /// PQ/ADC-backed recall — see `train_pq()`'s docstring for the real tradeoff before
     /// reaching for this over `recall()`. FAILS CLOSED: raises `ValueError` if `train_pq()`
     /// hasn't run yet, rather than silently falling back to a different search.
     fn recall_pq(&mut self, query: Vec<f32>, top_k: usize) -> PyResult<Vec<MnemeHit>> {
-        if !self.shard.segment().pq_trained() {
+        if !self.shard.pq_trained() {
             return Err(PyValueError::new_err(
                 "recall_pq: no PQ codebook trained yet -- call train_pq() first (see pq_trained())",
             ));
         }
         let hits = self
             .shard
-            .segment()
             .recall_pq(&query, &MsegFilter::default(), top_k)
             .map_err(to_py_err)?;
         Ok(hits
@@ -172,7 +236,6 @@ impl MnemeStore {
     fn recall(&mut self, query: Vec<f32>, top_k: usize) -> PyResult<Vec<MnemeHit>> {
         let hits = self
             .shard
-            .segment()
             .recall(&query, &MsegFilter::default(), top_k)
             .map_err(to_py_err)?;
         Ok(hits
@@ -198,7 +261,6 @@ impl MnemeStore {
         };
         let hits = self
             .shard
-            .segment()
             .recall(&query, &filter, top_k)
             .map_err(to_py_err)?;
         Ok(hits
@@ -219,11 +281,10 @@ impl MnemeStore {
     /// underlying `Hit` type does not surface one) -- filter the returned `slot_id`s yourself if
     /// you need layer-scoped lexical search.
     fn bm25_search(&mut self, query: String, top_k: usize) -> PyResult<Vec<MnemeHit>> {
-        let seg = self.shard.segment();
-        let n = seg.slot_count();
+        let n = self.shard.slot_count();
         let mut rows: Vec<(u32, String)> = Vec::new();
         for idx in 0..n {
-            if let Ok(hit) = seg.get(idx) {
+            if let Ok(hit) = self.shard.get(idx) {
                 rows.push((idx, hit.text));
             }
         }
@@ -250,39 +311,79 @@ impl MnemeStore {
     /// Add a typed edge slot_id -> target (type + weight, 0-255 each).
     fn add_edge(&mut self, slot_id: u32, target: u32, edge_type: u8, weight: u8) -> PyResult<()> {
         self.shard
-            .segment()
-            .add_edge(slot_id, target, edge_type, weight)
+            .add_edge(&mut self.signer, slot_id, target, edge_type, weight)
             .map_err(to_py_err)
     }
 
     /// Typed graph traversal from a single seed slot, up to `max_hops` of `edge_type` edges.
     fn traverse_typed(&mut self, seed: u32, edge_type: u8, max_hops: u8) -> PyResult<Vec<u32>> {
         self.shard
-            .segment()
             .traverse_typed(&[seed], edge_type, max_hops)
             .map_err(to_py_err)
     }
 
     /// Number of live memories in the shard.
     fn live_count(&mut self) -> u32 {
-        self.shard.segment().live_count()
+        self.shard.live_count()
     }
 
     /// Delete a memory by slot id (tombstone; text/vector bytes reclaimed on the next compact()).
     fn delete(&mut self, slot_id: u32) -> PyResult<()> {
-        self.shard.segment().delete(slot_id).map_err(to_py_err)
+        self.shard
+            .delete(&mut self.signer, slot_id)
+            .map_err(to_py_err)
     }
 
     /// Flush pending writes to disk. The engine flushes on write already; call explicitly only
     /// when you need a durability point before an external event (e.g. before a backup snapshot).
     fn flush(&mut self) -> PyResult<()> {
-        self.shard.segment().flush().map_err(to_py_err)
+        self.shard.flush().map_err(to_py_err)
     }
+}
+
+/// Create the vault that holds the signing keys, once per computer or server. Returns the root
+/// fingerprint; keep a copy away from the data, it is what a later verifier pins.
+///
+/// Give `key_file` (created if missing, must not live in the data or key folder) or `passphrase`
+/// (12 characters or more; `ICARUS_PASSPHRASE` is used when neither is given). `key_dir` defaults
+/// to `$ICARUS_HOME/keys`, else `~/.icarus/keys`. An existing vault is never overwritten.
+#[pyfunction]
+#[pyo3(signature = (data_root, key_dir=None, passphrase=None, key_file=None))]
+fn init_vault(
+    data_root: String,
+    key_dir: Option<String>,
+    passphrase: Option<String>,
+    key_file: Option<String>,
+) -> PyResult<String> {
+    let passphrase = passphrase.map(Zeroizing::new);
+    let dir = match key_dir {
+        Some(dir) => dir.into(),
+        None => KeyLocation::from_env().map_err(to_py_err)?.dir,
+    };
+    let source = match (key_file, passphrase) {
+        (Some(_), Some(_)) => {
+            return Err(PyValueError::new_err(
+                "give either key_file or passphrase, not both",
+            ))
+        }
+        (Some(path), None) => NewSource::Keyfile(path.into()),
+        (None, given) => NewSource::Passphrase(
+            given
+                .or_else(|| Credentials::from_env().passphrase)
+                .ok_or_else(|| {
+                    PyValueError::new_err("give key_file or passphrase (or ICARUS_PASSPHRASE)")
+                })?,
+        ),
+    };
+    vault::init(&dir, &source, &[data_root.into()])
+        .map(|report| report.fingerprint)
+        .map_err(to_py_err)
 }
 
 #[pymodule]
 fn mneme_python(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MnemeStore>()?;
     m.add_class::<MnemeHit>()?;
+    m.add_function(wrap_pyfunction!(init_vault, m)?)?;
     Ok(())
 }

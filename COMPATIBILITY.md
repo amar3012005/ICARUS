@@ -32,7 +32,9 @@ One directory per tenant under `<dataRoot>/<org>/`. Observed file set:
 | `shard.mnsw` | `crate/mnsw-index` | Serialized usearch HNSW graph, built lazily. |
 | `shard.lock` | `crate/mseg` | Empty; an `flock(LOCK_EX\|LOCK_NB)` on its descriptor is the lock. |
 | `audit.jsonl` | Node layer | Append-only SLH-DSA-signed audit log. Present once HIVEMIND is connected. |
-| `signatures.jsonl` | Node layer | Per-slot ML-DSA-65 signatures. Same condition. |
+| `shard.ledger` | `crate/icarus-ledger` | Since 0.2.0: store id, tenant and one signed entry (ML-DSA) per record version. |
+| `shard.wal` | `crate/icarus-ledger` | Since 0.2.0: write log. It is replayed when the store is opened; do not delete it. |
+| `signatures.jsonl` | Node layer | 0.1.x only: per-slot ML-DSA-65 signatures over slot and text. Read, no longer written. |
 
 Notes that are part of the baseline, not incidental:
 

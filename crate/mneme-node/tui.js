@@ -34,7 +34,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { c, heading, ok, err, bullet, glyphs, rule, spinnerFrame } = require('./theme.js');
 const {
-  loadCfg, saveCfg, ingestDir, recallQuery, statusReport, richOrgStats, signingEnabled, embeddingsConfigured,
+  loadCfg, saveCfg, ingestDir, recallQuery, statusReport, richOrgStats, embeddingsConfigured,
   openRouterApiKey, setOpenRouterApiKey, resolveSynthesisModel, fetchOpenRouterModels, fetchOpenRouterModel, selectOpenRouterModels, classifyChatFailure, chatWithOpenRouter, createPersonaSkill, selectPersonaSkill, clearPersonaSkill, skillList,
   hivemindConfigured, hivemindIngestDir, formatHivemindProgress, attemptHivemindOAuth,
   DEFAULT_HIVEMIND_AUTH_URL, DEFAULT_HIVEMIND_API_URL,
@@ -1120,7 +1120,7 @@ async function dispatch(line, state, cfg) {
       const s = await callMemory('status', {}, cfg);
       out(state, `\n${heading('memory atlas')}  ${m.faint('local .amr index')}`);
       out(state, `${m.faint('root')} ${c.path(s.dataRoot)}  ${m.faint('dimension')} ${s.dim}`);
-      out(state, `${m.faint('HIVEMIND')} ${s.hivemindConnected ? c.success('● connected') : c.dim('○ not connected')}   ${m.faint('SIGNING')} ${signingEnabled(cfg) ? c.success('● enabled') : c.dim('○ off')}`);
+      out(state, `${m.faint('HIVEMIND')} ${s.hivemindConnected ? c.success('● connected') : c.dim('○ not connected')}   ${m.faint('SIGNING')} ${require('./keys.js').exists() ? c.success('● every write') : c.dim('○ no keys, saving off')}`);
       out(state, m.faint('────────────────────────────────────────────────'));
       if (!s.shards.length) { out(state, c.dim('no shards yet')); break; }
       for (const sh of s.shards) {

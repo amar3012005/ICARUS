@@ -1,0 +1,103 @@
+//! Who signs, and where the public keys are.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use icarus_crypto::sig::Algorithm;
+use icarus_crypto::vault::{self, Credentials, Signed, Vault};
+
+use crate::error::{Error, Result};
+
+pub trait RecordSigner {
+    /// The key the next signature of `tenant` is made with. It is part of what is signed.
+    fn signing_key(&mut self, tenant: &str) -> Result<(String, Algorithm)>;
+    fn sign(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed>;
+}
+
+impl RecordSigner for Vault {
+    fn signing_key(&mut self, tenant: &str) -> Result<(String, Algorithm)> {
+        Ok(Vault::signing_key(self, tenant)?)
+    }
+    fn sign(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {
+        Ok(self.sign_record(tenant, msg)?)
+    }
+}
+
+impl RecordSigner for Arc<Mutex<Vault>> {
+    fn signing_key(&mut self, tenant: &str) -> Result<(String, Algorithm)> {
+        let mut vault = self
+            .lock()
+            .map_err(|_| Error::Io("the vault is unusable".into()))?;
+        RecordSigner::signing_key(&mut *vault, tenant)
+    }
+    fn sign(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {
+        let mut vault = self
+            .lock()
+            .map_err(|_| Error::Io("the vault is unusable".into()))?;
+        RecordSigner::sign(&mut *vault, tenant, msg)
+    }
+}
+
+/// Where the vault of a store is, and the root key it must have.
+#[derive(Debug, Clone)]
+pub struct KeyLocation {
+    pub dir: PathBuf,
+    pub pin: Option<String>,
+}
+
+impl KeyLocation {
+    /// `$ICARUS_HOME/keys` (else `~/.icarus/keys`), pinned by `ICARUS_ROOT_FINGERPRINT`.
+    pub fn from_env() -> Result<Self> {
+        Ok(Self {
+            dir: vault::default_dir()
+                .ok_or_else(|| Error::Invalid("no home folder: set ICARUS_HOME".into()))?,
+            pin: vault::pin_from_env(),
+        })
+    }
+}
+
+/// The vault of `keys`, opened when something first has to be signed, with the passphrase or
+/// key file from the environment. It never asks anyone.
+pub struct EnvSigner {
+    keys: KeyLocation,
+    apart_from: Vec<PathBuf>,
+    vault: Option<Vault>,
+}
+
+impl EnvSigner {
+    pub fn new(keys: KeyLocation, data_root: &Path) -> Self {
+        let mut apart_from = vec![data_root.to_path_buf()];
+        apart_from.extend(keys.dir.parent().map(Path::to_path_buf));
+        Self {
+            keys,
+            apart_from,
+            vault: None,
+        }
+    }
+
+    fn with<T>(&mut self, op: impl Fn(&mut Vault) -> vault::Result<T>) -> Result<T> {
+        if let Some(open) = &mut self.vault {
+            match op(open) {
+                // Re-wrapped by another process since it was opened: open it again.
+                Err(vault::Error::WrongSecret | vault::Error::Locked(_)) => self.vault = None,
+                other => return Ok(other?),
+            }
+        }
+        let open = Vault::open(
+            &self.keys.dir,
+            &Credentials::from_env(),
+            &self.apart_from,
+            self.keys.pin.as_deref(),
+        )?;
+        Ok(op(self.vault.insert(open))?)
+    }
+}
+
+impl RecordSigner for EnvSigner {
+    fn signing_key(&mut self, tenant: &str) -> Result<(String, Algorithm)> {
+        self.with(|v| v.signing_key(tenant))
+    }
+    fn sign(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {
+        self.with(|v| v.sign_record(tenant, msg))
+    }
+}

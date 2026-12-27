@@ -707,6 +707,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "icarus-ledger"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "icarus-crypto",
+ "icarus-ledger",
+ "mseg",
+ "mseg-format",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -896,6 +910,7 @@ version = "0.1.0"
 dependencies = [
  "icarus-crypto",
  "icarus-harness",
+ "icarus-ledger",
  "mneme-bm25",
  "mseg",
  "napi",
@@ -921,9 +936,12 @@ dependencies = [
 name = "mneme-python"
 version = "0.1.0"
 dependencies = [
+ "icarus-crypto",
+ "icarus-ledger",
  "mneme-bm25",
  "mseg",
  "pyo3",
+ "zeroize",
 ]
 
 [[package]]

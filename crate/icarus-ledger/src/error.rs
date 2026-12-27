@@ -1,0 +1,76 @@
+//! Errors, each starting with a stable code that callers can match on.
+
+use std::fmt;
+
+use icarus_crypto::vault;
+use mseg::MsegError;
+
+#[derive(Debug)]
+pub enum Error {
+    /// A store written by ICARUS 0.1.x: readable, not writable until it is migrated.
+    NeedsMigration,
+    /// The ledger or the write log does not agree with itself or with the store.
+    StoreTampered(String),
+    /// A record is not what was signed.
+    RecordTampered(String),
+    /// A value that is not accepted.
+    Invalid(String),
+    Io(String),
+    Vault(vault::Error),
+    Engine(MsegError),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NeedsMigration => "ICARUS_STORE_NEEDS_MIGRATION",
+            Self::StoreTampered(_) => "ICARUS_STORE_TAMPERED",
+            Self::RecordTampered(_) => "ICARUS_RECORD_TAMPERED",
+            Self::Invalid(_) => "ICARUS_RECORD_INVALID",
+            Self::Io(_) => "ICARUS_STORE_IO",
+            Self::Vault(e) => e.code(),
+            Self::Engine(_) => "ICARUS_STORE_ENGINE",
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // The vault and the engine word their own errors.
+            Self::Vault(e) => e.fmt(f),
+            Self::Engine(e) => e.fmt(f),
+            Self::NeedsMigration => write!(
+                f,
+                "{}: this store was written by an earlier ICARUS and has no signature ledger. \
+                 It can be read; it must be migrated before it can be written",
+                self.code()
+            ),
+            Self::StoreTampered(m) | Self::RecordTampered(m) | Self::Invalid(m) | Self::Io(m) => {
+                write!(f, "{}: {m}", self.code())
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<vault::Error> for Error {
+    fn from(e: vault::Error) -> Self {
+        Self::Vault(e)
+    }
+}
+
+impl From<MsegError> for Error {
+    fn from(e: MsegError) -> Self {
+        Self::Engine(e)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}

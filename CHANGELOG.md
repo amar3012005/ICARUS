@@ -15,6 +15,14 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
 - **The old unencrypted secret keys in `~/.icarus/keys` are destroyed** when the vault is made.
   Old signatures still verify, but an older ICARUS version cannot sign with this home again.
 - A signature that cannot be made is now an error, not a silently unsigned record.
+- **Signing cannot be switched off.** `signing.disabled` in `config.json` is ignored.
+- **A store written by this version must not be written by 0.1.x again**: its records would have no
+  ledger entry and would be reported as unsigned.
+- New files in every tenant folder: `shard.ledger` and `shard.wal`. Back them up with the rest.
+- `icarus verify` exits with code 2 when a record does not verify.
+- Deleting a record now needs the signing keys, because the deletion is signed.
+- The local daemon speaks protocol 5: with a passphrase vault, a write through it needs the
+  passphrase from the caller. A running older daemon is replaced automatically.
 - Audit checkpoints are signed with SLH-DSA-SHA2-256s (was 128s).
 - The Node addon no longer exports functions that hand out or accept raw secret keys.
 
@@ -23,6 +31,10 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
 - No crate is published to crates.io (`publish = false`).
 
 ### Added
+- `crate/icarus-ledger`: signature over the whole record, made before the change is committed,
+  with a write log that finishes or discards an interrupted write on the next open.
+- `icarus verify` without a slot id checks the whole store; `verify_slot` / `verify_all` in the
+  Node and Python bindings.
 - Encrypted key vault with `icarus init`, `icarus key show|rotate|rewrap`, three key sources
   (OS key store, key file, passphrase) and a root fingerprint you can pin.
 - `icarus-crypto` crate with known-answer tests for ML-DSA-65/87 (FIPS 204), ML-KEM-768

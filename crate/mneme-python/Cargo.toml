@@ -17,6 +17,11 @@ name = "mneme_python"
 # Same engine the Node binding wraps -- one Rust core, two language bindings, identical on-disk
 # format and identical behavior. Not a reimplementation.
 mseg = { path = "../mseg" }
+# Every write is signed before it is committed; reading needs no key.
+icarus-ledger = { path = "../icarus-ledger" }
+# Creating the vault that holds the signing keys.
+icarus-crypto = { path = "../icarus-crypto" }
+zeroize = { version = "=1.9.2" }
 mneme-bm25 = { path = "../mneme-bm25" }
 # `extension-module` is DELIBERATELY NOT a default feature here. That feature tells pyo3 not to
 # link libpython (Python provides its own symbols at dlopen time) -- correct for a wheel maturin

@@ -49,12 +49,12 @@ export class MnemeMemoryBackend {
     const vec = Array.isArray(rec._vector) ? Float32Array.from(rec._vector) : new Float32Array(this.dim);
     const slot = this.store.insertLayered(JSON.stringify(clean), vec, 0, layer);
     this.idToSlot.set(id, slot);
-    if (old != null) { try { this.store.delete(old); } catch { /* ignore */ } }
+    if (old != null) this.store.delete(old);
     this.store.flush();
   }
   remove(id) {
     const slot = this.idToSlot.get(id);
-    if (slot != null) { try { this.store.delete(slot); } catch { /* ignore */ } this.idToSlot.delete(id); this.store.flush(); }
+    if (slot != null) { this.store.delete(slot); this.idToSlot.delete(id); this.store.flush(); }
   }
 }
 

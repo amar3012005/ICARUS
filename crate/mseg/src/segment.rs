@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use memmap2::{Mmap, MmapMut};
 use mseg_format::{
     flags, read_text, FileHeader, MsegError, Result, SlotHeader, TextRef, EDGE_WIRE_BYTES,
-    FILE_HEADER_SIZE, SLOT_REGION_OFFSET, SLOT_SIZE,
+    FILE_HEADER_SIZE, MAX_TEXT_BYTES, SLOT_REGION_OFFSET, SLOT_SIZE,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -59,6 +59,9 @@ pub struct Segment {
     hnsw: Option<crate::index::AsyncIndexer>, // optional async HNSW overlay (P3)
     pq_cache: Option<mpq::PqCodebook>, // lazily-loaded `.mpq` codebook (P4 ADC recall — pq.rs/crud.rs)
 }
+
+/// Largest vector dimension a segment header may claim.
+pub const MAX_DIM: usize = 65_536;
 
 #[inline]
 fn vec_bytes(dim: usize) -> usize {
@@ -167,14 +170,33 @@ impl Segment {
             return Err(MsegError::BadHeader);
         }
         let dim = hdr.dim() as usize;
+        if dim == 0 || dim > MAX_DIM {
+            return Err(MsegError::Corrupt(format!(
+                "header claims an impossible vector dimension ({dim})"
+            )));
+        }
         let file_len = mmap.len() as u64;
         if file_len < mseg_len_for(0) {
             return Err(MsegError::Corrupt("mseg shorter than slot region".into()));
         }
-        let capacity = ((file_len - SLOT_REGION_OFFSET as u64) / SLOT_SIZE as u64) as usize;
+        let slots_in_file = ((file_len - SLOT_REGION_OFFSET as u64) / SLOT_SIZE as u64) as usize;
 
         let vec_file = OpenOptions::new().read(true).write(true).open(&vec_path)?;
         let vec_mmap = unsafe { MmapMut::map_mut(&vec_file)? };
+        // A crash while growing can leave one file longer than the other, so only what both
+        // hold is usable. A header claiming more than that was damaged: refuse it here rather
+        // than read past the end of a map later.
+        let capacity = slots_in_file.min(vec_mmap.len() / vec_bytes(dim));
+        let claimed = if hdr.format_version() < 1 {
+            hdr.slot_count()
+        } else {
+            hdr.slot_count().max(hdr.committed_count())
+        };
+        if claimed as usize > capacity {
+            return Err(MsegError::Corrupt(format!(
+                "header claims {claimed} slots but the files hold {capacity}"
+            )));
+        }
 
         let mut txt_file = OpenOptions::new().read(true).write(true).open(&txt_path)?;
         let txt_len = txt_file.seek(SeekFrom::End(0))?;
@@ -240,6 +262,10 @@ impl Segment {
 
     pub fn dim(&self) -> usize {
         self.dim
+    }
+    /// Bytes in the edge overflow file.
+    pub(crate) fn edge_len(&self) -> u64 {
+        self.edg_len
     }
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -373,11 +399,27 @@ impl Segment {
         Ok(r)
     }
 
+    /// Refuse a text reference that points outside `.txt` or claims more than a memory may
+    /// hold, before anything is allocated for it.
+    fn check_text_ref(&self, r: TextRef) -> Result<()> {
+        let start = r.text_ptr as u64;
+        let end = start + r.text_len_lz4 as u64;
+        if end > self.txt_len || r.text_len_raw as usize > MAX_TEXT_BYTES {
+            return Err(MsegError::OutOfBounds {
+                start: start as usize,
+                end: end as usize,
+                len: self.txt_len as usize,
+            });
+        }
+        Ok(())
+    }
+
     /// Read + decompress the text block referenced by `r` from `.txt`.
     pub fn read_text_block(&mut self, r: TextRef) -> Result<Vec<u8>> {
         if r.is_empty() {
             return Ok(Vec::new());
         }
+        self.check_text_ref(r)?;
         let mut buf = vec![0u8; r.text_len_lz4 as usize];
         self.txt_file.seek(SeekFrom::Start(r.text_ptr as u64))?;
         self.txt_file.read_exact(&mut buf)?;
@@ -419,6 +461,11 @@ impl Segment {
                 continue;
             }
             let len = slot.text_len_lz4() as usize;
+            self.check_text_ref(TextRef {
+                text_ptr: slot.text_ptr(),
+                text_len_lz4: slot.text_len_lz4(),
+                text_len_raw: slot.text_len_raw(),
+            })?;
             let mut buf = vec![0u8; len];
             self.txt_file
                 .seek(SeekFrom::Start(slot.text_ptr() as u64))?;
@@ -531,6 +578,14 @@ impl Segment {
 
     /// Read `len` typed-edge bytes from the `.edg` region at `ptr`.
     pub(crate) fn read_edge_bytes(&self, ptr: u32, len: usize) -> Result<Vec<u8>> {
+        let end = (ptr as u64).saturating_add(len as u64);
+        if end > self.edg_len {
+            return Err(MsegError::OutOfBounds {
+                start: ptr as usize,
+                end: end as usize,
+                len: self.edg_len as usize,
+            });
+        }
         let mut f = &self.edg_file;
         f.seek(SeekFrom::Start(ptr as u64))?;
         let mut buf = vec![0u8; len];

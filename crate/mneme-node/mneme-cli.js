@@ -19,7 +19,7 @@ function getMnemeStore() { return require('./index.js').MnemeStore; }
 const {
   HOME, CFG_PATH, loadCfg, saveCfg, statusReport, ingestDir, recallQuery, embeddingsConfigured,
   llmConfigured, skillSave, skillList, parseClaudeTranscript,
-  signingEnabled, signingEnforced, checkpointAudit, verifyAuditChain,
+  checkpointAudit, verifyAuditChain,
   hivemindConfigured, hivemindIngestDir, formatHivemindProgress, attemptHivemindOAuth,
   DEFAULT_HIVEMIND_AUTH_URL, DEFAULT_HIVEMIND_API_URL,
   ICARUS_VERSION, checkForUpdate, performSelfUpdate, noIngestableFilesReason, HIVEMIND_INGESTABLE_EXTS, pickFolderNative,
@@ -856,7 +856,8 @@ async function cmdStatus(_flags, cfg) {
   console.log(rule());
   console.log(`${c.dim(glyphs.accentBar)} Developer  ${cfg.developer?.signedIn ? c.success('credential stored') : c.dim('not signed in (optional)')}`);
   console.log(`${c.dim(glyphs.accentBar)} HIVEMIND   ${s.hivemindConnected ? c.success('connected') : c.dim('not connected')}`);
-  console.log(`${c.dim(glyphs.accentBar)} Signing    ${signingEnabled(cfg) ? keys.exists() ? c.success(signingEnforced(cfg) ? 'ML-DSA (FIPS 204), enforced (fail-closed)' : 'ML-DSA (FIPS 204), on') : c.dim(`no keys yet. Run: icarus init`) : c.dim('disabled')}`);
+  const ignored = cfg.signing?.disabled ? c.dim(' (signing.disabled in config is ignored since 0.2.0)') : '';
+  console.log(`${c.dim(glyphs.accentBar)} Signing    ${keys.exists() ? c.success('ML-DSA (FIPS 204), every write is signed') + ignored : c.dim('no keys yet, so nothing can be saved. Run: icarus init')}`);
   console.log(`${c.dim(glyphs.accentBar)} Audit      ${c.success('SLH-DSA-SHA2-256s (FIPS 205) checkpoints')} ${c.dim('— icarus audit checkpoint/verify')}`);
   if (!s.shards.length) return console.log(c.dim(`\nno shards yet — run: ${c.command('icarus ingest <dir> --org <name>')}`));
   console.log(`\n${c.system(glyphs.diamond)} ${heading('shards')}`);
@@ -1291,22 +1292,39 @@ function cmdKey(flags, cfg) {
   throw new Error('usage: icarus key <show|rotate --org <name>|rewrap [--key-source <source>]>');
 }
 
-// `icarus verify` — independent proof that a memory hasn't been tampered with since it was
-// written: re-derives the same canonical payload (slot id + current stored text) and checks it
-// against the recorded ML-DSA-65 signature. Reports one of three real states, not just a
-// boolean: no signature ever recorded (written before signing was enabled, or signing was off),
-// signature present and valid, or signature present but the content no longer matches it — the
-// last case is the one that actually matters (real tamper detection, verified in this session
-// by rewriting a slot's stored text directly and confirming this goes invalid).
+// `icarus verify`: proof that records are what was signed. Each signature covers the record's
+// text, vector, time, edges, its place in the store and how often it was rewritten; deletions are
+// signed too. With a slot id one record is checked, without one the whole store.
+// Exit code: 0 nothing wrong, 2 tampering or damage.
 async function cmdVerify(flags, cfg) {
   const org = flags.org || 'default';
+  if (flags._[0] === undefined) return verifyWholeStore(org, cfg);
   const slotId = Number(flags._[0]);
-  if (!Number.isInteger(slotId) || slotId < 0) throw new Error('usage: icarus verify <slot_id> --org <name>');
+  if (!Number.isInteger(slotId) || slotId < 0) throw new Error('usage: icarus verify [<slot_id>] --org <name>');
   const r = await callMemory('verify_slot', { slot_id: slotId, org }, cfg);
-  if (!r.signed) return console.log(c.dim(`slot ${slotId} in "${org}": no signature recorded (written before signing was enabled, or signing was off).`));
-  if (r.valid) return console.log(ok(`slot ${c.path(slotId)} in "${c.path(org)}": signature valid (signed ${r.signedAt}).`));
-  console.log(err(`slot ${c.path(slotId)} in "${c.path(org)}": signature ${c.bold('INVALID')} — content does not match what was signed at ${r.signedAt}.`));
-  process.exitCode = 1;
+  const where = `slot ${c.path(slotId)} in "${c.path(org)}"`;
+  if (!r.signed) return console.log(c.dim(`slot ${slotId} in "${org}": no signature recorded.`));
+  const older = r.legacy ? ' (0.1.x signature: covers the text only)' : '';
+  if (r.valid) {
+    const by = r.keyId ? ` ${r.alg || ''} key ${r.keyId}`.replace('  ', ' ') : '';
+    return console.log(ok(`${where}: signature valid${r.deleted ? ', signed deletion' : ''}.${by ? c.dim(` Signed with${by}.`) : ''}${older}`));
+  }
+  console.log(err(`${where}: signature ${c.bold('INVALID')}: ${r.reason || 'the content does not match what was signed'}.${older}`));
+  process.exitCode = 2;
+}
+
+async function verifyWholeStore(org, cfg) {
+  const r = await callMemory('verify_store', { org }, cfg);
+  if (r.storeError) console.log(err(`store "${c.path(org)}": ${r.storeError}`));
+  for (const f of r.failures) console.log(err(`slot ${c.path(f.slotId)}: ${f.reason}`));
+  console.log(`${r.verified} verified, ${r.deleted} signed deletions, ${r.unsigned.length} unsigned, ${r.failures.length} failed.`);
+  if (r.legacy) console.log(c.dim('This store was written by 0.1.x: it can be read, not written, until it is migrated.'));
+  if (!r.ok) {
+    console.log(err(`store "${c.path(org)}" did ${c.bold('NOT')} verify.`));
+    process.exitCode = 2;
+  } else if (!r.legacy) {
+    console.log(ok(`store "${c.path(org)}": every record verifies. Rollback of the whole folder is not checked.`));
+  }
 }
 
 // `icarus audit checkpoint|verify` — the hash-chain audit trail (SLH-DSA checkpoints, FIPS 205),
@@ -1815,8 +1833,10 @@ async function main() {
                                         new signing key; earlier signatures still verify
   icarus key rewrap [--key-source <source>] [--key-file <path>]
                                         change the passphrase or where the key comes from
-  icarus verify <slot_id> --org <name> check a memory's ML-DSA (FIPS 204) signature against its
-                                        current stored content.
+  icarus verify [<slot_id>] --org <name>
+                                        check ML-DSA (FIPS 204) signatures against what is stored
+                                        now: one record, or the whole store. Exit code 2 on
+                                        tampering or damage.
   icarus audit checkpoint --org <name> sign the audit trail's current tip with SLH-DSA-SHA2-256s
                                         (FIPS 205) — a separate key and algorithm from icarus
                                         verify above, attesting the SEQUENCE of writes hasn't

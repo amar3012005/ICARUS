@@ -7,9 +7,14 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
+import { initTestKeys } from '../helpers/test-keys.mjs';
 
+// cli-lib reads ICARUS_HOME when it loads, and every write needs keys.
+const home = mkdtempSync(join(tmpdir(), 'icarus-fallback-home-'));
+process.env.ICARUS_HOME = home;
+initTestKeys(home);
 const require = createRequire(import.meta.url);
-const { ingestDir, openStore, recallQuery } = require('../../cli-lib.js');
+const { ingestDir, openStore, recallQuery, requireSigner } = require('../../cli-lib.js');
 
 test('remote embedding and reranking outages preserve local lexical ingest and recall', async () => {
   const root = mkdtempSync(join(tmpdir(), 'icarus-retrieval-fallback-'));
@@ -24,14 +29,15 @@ test('remote embedding and reranking outages preserve local lexical ingest and r
     const cfg = {
       dataRoot: join(root, 'data'), dim: 1024,
       embeddings: { disabled: false, endpoint: 'https://embed.invalid', model: 'bge-m3', apiKey: 'broken', timeoutMs: 20 },
-      llm: { disabled: true }, signing: { disabled: true },
+      llm: { disabled: true },
       hivemind: { connected: true, token: 'test', apiUrl: 'https://core.invalid' },
     };
 
     // Native shard creation is intentionally outside the remote-provider latency assertion.
     // The product operation pays that one local open cost; this checks that the dead provider
     // itself is bounded instead of inheriting fetch's unbounded network wait.
-    openStore(cfg, 'default');
+    // So is making this tenant's signing key, once.
+    requireSigner(cfg, 'default');
     const startedAt = Date.now();
     const ingested = await ingestDir(docs, 'default', cfg);
     assert.ok(Date.now() - startedAt < 500, 'a dead provider must time out once, not use the platform fetch timeout');

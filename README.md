@@ -32,6 +32,7 @@ icarus init                      # choose where the protecting key comes from; p
 icarus key show                  # fingerprint and each tenant's keys
 icarus key rotate --org acme     # new signing key; earlier signatures still verify
 icarus key rewrap --key-source passphrase   # change the passphrase or key source
+icarus verify --org acme         # check every record; exit code 2 if one does not match
 ```
 
 Nothing can be saved before `icarus init`; keys are never made silently. The vault lives in

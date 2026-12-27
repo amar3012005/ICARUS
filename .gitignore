@@ -3,6 +3,10 @@ loop/logs/
 loop/PAUSE
 loop/.recon-current.md
 
+# Core dumps hold process memory: never commit one
+core
+core.[0-9]*
+
 # Rust build output
 crate/target/
 **/*.rs.bk

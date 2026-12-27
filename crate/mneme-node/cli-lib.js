@@ -142,85 +142,52 @@ const REL_WORD_TO_TYPE = {
 // integration only -- so a skill's content surfaces in `icarus recall` alongside real memories.
 const SKILLS_DIR = path.join(HOME, 'skills');
 
-// Post-quantum signing (ML-DSA-65 / FIPS 204) — every memory signed at write time, on by
-// default, matching the real production design this was modeled on (see mneme-node/src/lib.rs's
-// `sign` module for the crypto itself and why it's a side-table, not a slot-format change).
-// Deliberately simpler key handling than a multi-tenant server: this is a single-user local CLI,
-// so ONE keypair lives at ~/.icarus/keys, generated transparently on first use — no signup, no
-// network, no manual `icarus keygen` step required for the "on by default" property to hold.
+// Post-quantum signing (ML-DSA-65 / FIPS 204). The engine signs every insert, edge and delete
+// before it commits it, so there is nothing here to switch on or off: without the key nothing is
+// written. This file only hands the opened vault to the store and reports what a check found.
 const SIGN_KEYS_DIR = keys.KEYS_DIR;
-function signaturesPath(cfg, org) {
-  return path.join(cfg.dataRoot, org, 'signatures.jsonl');
-}
 
-/** True unless explicitly disabled — signing needs no external key/network (unlike embeddings/
- * llm), so there's no "no key configured" case to gate on; the only way it's off is a person
- * turning it off. */
-function signingEnforced(cfg) {
-  return process.env.ICARUS_SIGNING_ENFORCE === '1' || !!(cfg.signing && cfg.signing.enforce);
-}
-
-/** In enforce mode signing cannot be disabled: `signing.disabled` is ignored. */
-function signingEnabled(cfg) {
-  if (signingEnforced(cfg)) return true;
-  return !(cfg.signing && cfg.signing.disabled);
-}
-
-/** The exact bytes that get signed — MUST match between signSlot() and verifySlot(), and
- * changing this format later invalidates every existing signature (a real, honest tradeoff of
- * "the signature proves this exact text belongs to this exact slot," not something to change
- * casually). Binds the slot id INTO the payload so a signature can't be replayed onto a
- * different slot even if the text happens to collide. */
-function canonicalPayload(slotId, text) {
-  return Buffer.from(`slot:${slotId}\n${text}`, 'utf8');
-}
-
-/** Refuse a write up front when it could not be signed: no keys, or no way to open them. Keys
- * are never made silently; `icarus init` makes them. */
+/** Call BEFORE a write. Refuses up front when the write could not be signed (no keys, or no way
+ * to open them; keys are never made silently, `icarus init` makes them), and gives the store the
+ * opened vault so that a passphrase typed once covers this process. */
 function requireSigner(cfg, org) {
-  if (signingEnabled(cfg)) keys.requireSigner(cfg, org);
+  keys.requireSigner(cfg, org);
+  openStore(cfg, org).attachVault(keys.unlock(cfg));
 }
 
-/** Sign slot `slotId`'s `text` and append the signature to this org's signatures.jsonl. Fails
- * closed: a signature that cannot be made is an error, never a quietly unsigned record. */
-function signSlot(slotId, text, cfg, org) {
-  try {
-    const signed = keys.signRecord(cfg, org, canonicalPayload(slotId, text));
-    const line = JSON.stringify({
-      slot_id: slotId, key_id: signed.keyId, alg: signed.alg,
-      signature: signed.signature.toString('base64'), signed_at: new Date().toISOString(),
-    });
-    fs.appendFileSync(signaturesPath(cfg, org), line + '\n');
-    return true;
-  } catch (e) {
-    const what = signingEnforced(cfg) ? 'signing enforced' : 'signing failed';
-    throw new Error(`${what}: slot ${slotId} could not be signed (${e.message})`);
-  }
-}
-
-/** Verify a previously signed slot. Returns {signed: false} if no signature was ever recorded
- * for this slot (raw/unsigned memory — not itself suspicious, e.g. anything written before
- * signing was enabled), {signed: true, valid: bool} otherwise. */
-function verifySlot(slotId, cfg, org) {
-  const p = signaturesPath(cfg, org);
-  if (!fs.existsSync(p)) return { signed: false };
-  const lines = fs.readFileSync(p, 'utf8').split('\n').filter(Boolean);
-  // Last-match-wins: a slot could in principle be signed more than once (re-signed after a
-  // rewrite); the most recent entry is the one that should describe the slot's current content.
+/** A store written by 0.1.x keeps its signatures beside the data, over slot id and text only.
+ * They are still read until the store is migrated; nothing writes them any more. */
+function verifyLegacySlot(store, slotId, cfg, org) {
+  const p = path.join(cfg.dataRoot, org, 'signatures.jsonl');
+  if (!fs.existsSync(p)) return { signed: false, legacy: true };
   let entry = null;
-  for (const line of lines) {
+  for (const line of fs.readFileSync(p, 'utf8').split('\n').filter(Boolean)) {
     let d;
     try { d = JSON.parse(line); } catch (_) { continue; }
     if (d.slot_id === slotId) entry = d;
   }
-  if (!entry) return { signed: false };
-  const store = openStore(cfg, org);
-  const text = store.slotText(slotId);
-  const payload = canonicalPayload(slotId, text);
-  // A malformed signature is simply not valid. A key vault that fails its own checks throws:
-  // tampered keys must not look like one bad record.
+  if (!entry) return { signed: false, legacy: true };
+  const payload = Buffer.from(`slot:${slotId}\n${store.slotText(slotId)}`, 'utf8');
   const valid = keys.verifyRecord(org, entry.key_id, payload, Buffer.from(String(entry.signature || ''), 'base64'));
-  return { signed: true, valid, signedAt: entry.signed_at, keyId: entry.key_id || null };
+  return { signed: true, valid, legacy: true, signedAt: entry.signed_at, keyId: entry.key_id || null };
+}
+
+/** Check one slot: its content, its signed place and the signature. */
+function verifySlot(slotId, cfg, org) {
+  const store = openStore(cfg, org);
+  if (store.isLegacy()) return verifyLegacySlot(store, slotId, cfg, org);
+  const check = store.verifySlot(slotId);
+  if (check.status === 'unsigned') return { signed: false };
+  if (check.status === 'failed') return { signed: true, valid: false, reason: check.reason };
+  return {
+    signed: true, valid: true, keyId: check.keyId, alg: check.alg,
+    generation: check.generation, deleted: check.deleted,
+  };
+}
+
+/** Check every record of one org's store. */
+function verifyStore(cfg, org) {
+  return openStore(cfg, org).verifyAll();
 }
 
 // Audit trail — a hash-chained, append-only log of write events with SLH-DSA (FIPS 205) signed
@@ -860,10 +827,11 @@ async function skillSave(transcript, org, cfg) {
     const store = openStore(cfg, org);
     const zero = new Float32Array(cfg.dim);
     const slotId = store.insertLayered(md, zero, Date.now(), LAYER_SKILL);
-    if (signingEnabled(cfg)) signSlot(slotId, md, cfg, org);
     appendAuditEntry(cfg, org, 'insert', slotId, { source: 'skill-save', sourceFile: `${slug}.md` });
     store.flush();
-  } catch (_) {
+  } catch (e) {
+    // A refused write (keys, tampering, a store that needs migration) is never hidden.
+    if (/^ICARUS_/.test(e.message || '')) throw e;
     // Recall indexing is a bonus, not the point — the .md file on disk is the real artifact and
     // it's already written above, so a shard-side hiccup here must not make save() look failed.
   }
@@ -1099,12 +1067,10 @@ async function ingestDir(dir, org, cfg, onProgress) {
   let embeddingsAvailable = vectorMode;
   let usedVectors = false;
   const distillMode = llmConfigured(cfg);
-  const signMode = signingEnabled(cfg);
   const zero = new Float32Array(cfg.dim); // BM25 needs no vector; a placeholder keeps every
                                            // slot's dim consistent so a later `connect-embeddings`
                                            // + re-ingest doesn't hit a dimension mismatch.
   let n = 0;
-  let signed = 0;
   for (const f of files) {
     let chunks = chunk(fs.readFileSync(f, 'utf8'));
     // Distillation (TencentDB's L0->L1 in their own terms) is a per-chunk chat-completion call
@@ -1125,7 +1091,6 @@ async function ingestDir(dir, org, cfg, onProgress) {
           batch.forEach((t, j) => {
             const text = `${path.basename(f)}\n${t}`;
             const slotId = store.insert(text, vecs[j], Date.now());
-            if (signMode && signSlot(slotId, text, cfg, org)) signed++;
             appendAuditEntry(cfg, org, 'insert', slotId, { source: 'ingest-local', sourceFile: path.basename(f) });
             n++;
           });
@@ -1139,7 +1104,6 @@ async function ingestDir(dir, org, cfg, onProgress) {
           for (const t of batch) {
             const text = `${path.basename(f)}\n${t}`;
             const slotId = store.insert(text, zero, Date.now());
-            if (signMode && signSlot(slotId, text, cfg, org)) signed++;
             appendAuditEntry(cfg, org, 'insert', slotId, { source: 'ingest-local', sourceFile: path.basename(f) });
             n++;
           }
@@ -1150,7 +1114,6 @@ async function ingestDir(dir, org, cfg, onProgress) {
       for (const t of chunks.slice(nextChunk)) {
         const text = `${path.basename(f)}\n${t}`;
         const slotId = store.insert(text, zero, Date.now());
-        if (signMode && signSlot(slotId, text, cfg, org)) signed++;
         appendAuditEntry(cfg, org, 'insert', slotId, { source: 'ingest-local', sourceFile: path.basename(f) });
         n++;
       }
@@ -1161,7 +1124,7 @@ async function ingestDir(dir, org, cfg, onProgress) {
   store.flush();
   return {
     files: files.length, chunks: n, live: store.liveCount(),
-    mode: usedVectors ? (embeddingsAvailable ? 'vector' : 'hybrid') : 'lexical', distilled: distillMode, signed,
+    mode: usedVectors ? (embeddingsAvailable ? 'vector' : 'hybrid') : 'lexical', distilled: distillMode, signed: n,
   };
 }
 
@@ -1623,7 +1586,6 @@ async function saveLocalMemory(text, org, cfg, opts = {}) {
   requireSigner(cfg, org);
   const store = openStore(cfg, org);
   const hasOwnEmbeddings = embeddingsConfigured(cfg);
-  const signMode = signingEnabled(cfg);
   let vec = new Float32Array(cfg.dim);
   let vectorMode = false;
   // Same free-HIVEMIND-embedding-fallback convention as mirrorHivemindDocumentLocally()/
@@ -1642,7 +1604,6 @@ async function saveLocalMemory(text, org, cfg, opts = {}) {
   // correct by coincidence, since the engine's own default layer also happens to be 0). Fixed to
   // call insertLayered() with a real timestamp AND an explicit layer.
   const slotId = store.insertLayered(text, vec, Date.now(), LAYER_MEMORY);
-  if (signMode) signSlot(slotId, text, cfg, org);
   appendAuditEntry(cfg, org, 'insert', slotId, { source: opts.viaCloud ? 'save-cloud-mirror' : 'save-local' });
   if (vectorMode) store.enableHnsw();
   store.flush();
@@ -1811,7 +1772,6 @@ async function saveStructuredMemory(content, org, cfg, opts = {}) {
   }
   const storedText = JSON.stringify(rec);
   const slotId = store.insertLayered(storedText, vec, now.getTime(), LAYER_MEMORY);
-  if (signingEnabled(cfg)) signSlot(slotId, storedText, cfg, org);
   appendAuditEntry(cfg, org, 'insert', slotId, { source: 'save-memory-structured', sourceFile: opts.title || null });
   let edge = null;
   if (opts.relationship && opts.relatedTo) {
@@ -1904,7 +1864,6 @@ async function updateStructuredMemory(memoryId, patch, org, cfg) {
   }
   const now = Date.now();
   const newSlot = store.update(slot, JSON.stringify(merged), vec, now, old.valid_from || now);
-  if (signingEnabled(cfg)) signSlot(newSlot, JSON.stringify(merged), cfg, org);
   // Real gap caught live: native update() removes the OLD slot from the id-index (so findById
   // correctly resolves to the new slot afterward) but does NOT rewrite the old slot's own stored
   // JSON text — it stays "is_latest":true forever, so plain recall()/bm25Search() (which scan
@@ -1923,6 +1882,7 @@ async function updateStructuredMemory(memoryId, patch, org, cfg) {
  * hivemind_delete_memory semantics. `reason` is audit-only (never sent anywhere, just recorded
  * locally for "why was this removed" later). */
 function deleteStructuredMemory(memoryId, reason, org, cfg) {
+  requireSigner(cfg, org);
   const store = openStore(cfg, org);
   const slot = store.findById(memoryId);
   if (slot < 0) throw new Error(`no live memory with id "${memoryId}" in org "${org}"`);
@@ -2077,12 +2037,10 @@ async function mirrorHivemindDocumentLocally(documentId, sourceLabel, org, cfg) 
 
   requireSigner(cfg, org);
   const store = openStore(cfg, org);
-  const signMode = signingEnabled(cfg);
   const zero = new Float32Array(cfg.dim);
   let stored = 0;
   const insertOne = (text, vec) => {
     const slotId = store.insertLayered(text, vec, Date.now(), LAYER_EVIDENCE);
-    if (signMode) signSlot(slotId, text, cfg, org);
     appendAuditEntry(cfg, org, 'insert', slotId, { source: 'ingest-evidence', sourceFile: sourceLabel });
     stored++;
   };
@@ -2578,7 +2536,7 @@ module.exports = {
   OPENROUTER_KEYCHAIN_SERVICE, DEFAULT_OPENROUTER_SYNTHESIS_MODEL, openRouterApiKey, setOpenRouterApiKey, resolveSynthesisModel, fetchOpenRouterModels, fetchOpenRouterModel,
   selectOpenRouterModels, reasoningForModel, buildGroundedChatRequest, consumeOpenRouterSse, classifyChatFailure, chatWithOpenRouter, createPersonaSkill, selectPersonaSkill, clearPersonaSkill, activePersonaSkill,
   parseClaudeTranscript, SKILLS_DIR, LAYER_MEMORY, LAYER_EVIDENCE, LAYER_COGNITIVE, LAYER_SKILL,
-  signingEnabled, signingEnforced, requireSigner, signSlot, verifySlot, canonicalPayload, SIGN_KEYS_DIR,
+  requireSigner, verifySlot, verifyStore, SIGN_KEYS_DIR,
   appendAuditEntry, checkpointAudit, verifyAuditChain,
   hivemindConfigured, hivemindIngestDir, hivemindUploadFile, hivemindPollJob, formatHivemindProgress, attemptHivemindOAuth,
   hivemindFetchDocumentSegments, mirrorHivemindDocumentLocally, isInaccessibleHivemindDuplicate,

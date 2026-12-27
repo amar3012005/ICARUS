@@ -22,7 +22,11 @@ The engine does not embed text itself — you provide the vectors (from whatever
 you already use). This mirrors the Node binding's contract exactly.
 
 ```python
-from mneme_python import MnemeStore
+from mneme_python import MnemeStore, init_vault
+
+# Once per computer or server: the vault that holds the signing keys. Keep the key file away from
+# the data folder. `icarus init` in the command line tool does the same.
+init_vault("/path/to/data", key_file="/path/to/secret/icarus.key")
 
 store = MnemeStore("/path/to/data", "my-org", dim=1024)
 
@@ -33,6 +37,19 @@ hits = store.recall(my_embedding_model.embed("ui settings"), top_k=5)
 for h in hits:
     print(h.slot_id, h.score, h.text)
 ```
+
+### Signed writes
+
+Every insert, edge and delete is signed with the tenant's ML-DSA-65 key before it is committed.
+Without the key nothing is written; reading needs no secret.
+
+```python
+store.verify_slot(slot_id)  # {"status": "verified", "key_id": ..., "alg": "ML-DSA-65", ...}
+store.verify_all()          # {"ok": True, "verified": 1, "unsigned": [], "failures": [], ...}
+```
+
+A store written by 0.1.x has no signed ledger: it opens for reading, and writing is refused
+with `ICARUS_STORE_NEEDS_MIGRATION` until it is migrated.
 
 ### Native BM25 lexical search
 

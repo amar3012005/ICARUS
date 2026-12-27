@@ -15,7 +15,7 @@ use mseg_format::{
 
 use crate::{MemoryInput, Segment, SlotId};
 
-fn edges_to_bytes(edges: &[(u32, u8, u8)]) -> Vec<u8> {
+pub(crate) fn edges_to_bytes(edges: &[(u32, u8, u8)]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(edges.len() * EDGE_WIRE_BYTES);
     for &(t, ty, w) in edges {
         buf.extend_from_slice(&t.to_le_bytes());
@@ -32,7 +32,8 @@ impl Segment {
         let s = self.slot(slot_id as usize)?;
         if s.has_flag(flags::EDGE_OVERFLOW) {
             let (ptr, count) = s.edge_overflow();
-            let bytes = self.read_edge_bytes(ptr, count as usize * EDGE_WIRE_BYTES)?;
+            let len = (count as usize).saturating_mul(EDGE_WIRE_BYTES);
+            let bytes = self.read_edge_bytes(ptr, len)?;
             let mut out = Vec::with_capacity(count as usize);
             for c in bytes.as_chunks::<EDGE_WIRE_BYTES>().0 {
                 let target = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);

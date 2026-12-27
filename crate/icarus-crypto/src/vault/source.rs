@@ -44,6 +44,19 @@ pub struct Credentials {
     pub key_file: Option<PathBuf>,
 }
 
+impl Credentials {
+    /// What the environment offers: `ICARUS_PASSPHRASE` and `ICARUS_KEY_FILE`. Never asks.
+    pub fn from_env() -> Self {
+        let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+        Self {
+            passphrase: var("ICARUS_PASSPHRASE")
+                .and_then(|v| v.into_string().ok())
+                .map(Zeroizing::new),
+            key_file: var("ICARUS_KEY_FILE").map(PathBuf::from),
+        }
+    }
+}
+
 pub fn keychain_supported() -> bool {
     cfg!(any(target_os = "macos", target_os = "windows"))
 }

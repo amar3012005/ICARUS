@@ -7,13 +7,15 @@
 mod append;
 mod crud;
 mod graph;
+mod image;
 mod index;
 mod pq;
 mod segment;
 mod shard;
 mod types;
 
-pub use mseg_format::{flags, MsegError, Result};
+pub use image::{SlotImage, MAX_LAYER};
+pub use mseg_format::{flags, MsegError, Result, MAX_TEXT_BYTES};
 pub use segment::{read_live_texts_read_only, ReadOnlyRecord, Segment, SlotId};
 pub use shard::Shard;
 pub use types::{Filter, Hit, MemoryInput};

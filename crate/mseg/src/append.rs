@@ -80,7 +80,7 @@ impl Segment {
             } else {
                 h.set_slot_count(idx as u32 + 1); // count it only now
             }
-            h.set_live_count(h.live_count() + 1);
+            h.set_live_count(h.live_count().saturating_add(1));
         });
         Ok(idx as SlotId)
     }

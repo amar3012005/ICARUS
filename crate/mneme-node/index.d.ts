@@ -175,6 +175,32 @@ export interface RecordPage {
   rows: Array<RecordRow>
   nextSlot: number
 }
+/** What the signature ledger says about one slot. */
+export interface SlotCheck {
+  /** `verified`, `unsigned` or `failed`. */
+  status: string
+  keyId?: string
+  alg?: string
+  generation?: number
+  /** The slot holds a signed deletion. */
+  deleted: boolean
+  reason?: string
+}
+export interface SlotFailure {
+  slotId: number
+  reason: string
+}
+/** Every slot of a store checked against its signature ledger. */
+export interface StoreCheck {
+  ok: boolean
+  verified: number
+  deleted: number
+  unsigned: Array<number>
+  failures: Array<SlotFailure>
+  storeError?: string
+  /** Written by 0.1.x: readable, not writable until migrated. */
+  legacy: boolean
+}
 /** An opened vault. Signs; never gives out a key. */
 export declare class KeyVault {
   /**
@@ -195,7 +221,8 @@ export declare class KeyVault {
   rewrap(source: string, keyFile: string | undefined | null, interactive: boolean): string
 }
 /**
- * A per-org mneme store (wraps one `.amr` shard).
+ * A per-org mneme store (wraps one `.amr` shard). Every write is signed before it is
+ * committed; there is no way to write through this class without the tenant's signing key.
  *
  * Holds a native id→slot index (u64 hash of the record's JSON `id` → candidate slots) so JS
  * never needs an in-heap Map of every record — the index costs ~24 bytes/record in Rust
@@ -207,6 +234,14 @@ export declare class MnemeStore {
    * Builds the id→slot index with one mmap scan of live slots.
    */
   static open(dataRoot: string, orgId: string, dim: number): MnemeStore
+  /** Sign with an already opened vault (the CLI asks for a passphrase, the engine never does). */
+  attachVault(vault: KeyVault): void
+  /** Check one slot: its content, its signed place and the signature. */
+  verifySlot(slotId: number): SlotCheck
+  /** True for a store written by 0.1.x: no signed ledger yet, so it opens for reading only. */
+  isLegacy(): boolean
+  /** Check every slot of the store against the signature ledger. */
+  verifyAll(): StoreCheck
   /**
    * Insert a memory (text + embedding). `valid_from` is nanoseconds (0 = unspecified).
    * Returns the stable slot id.

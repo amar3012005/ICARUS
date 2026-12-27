@@ -128,6 +128,16 @@ impl Shard {
         let segment = if dir.join(format!("{SEGMENT_NAME}.amr")).exists() {
             Segment::open(&dir, SEGMENT_NAME)?
         } else {
+            // `create` truncates its files. With the slot file gone and the rest still here,
+            // creating would destroy what is left.
+            for ext in ["vec", "txt", "edg"] {
+                if dir.join(format!("{SEGMENT_NAME}.{ext}")).exists() {
+                    return Err(MsegError::Corrupt(format!(
+                        "{SEGMENT_NAME}.amr is missing but {SEGMENT_NAME}.{ext} is there; \
+                         nothing was changed"
+                    )));
+                }
+            }
             Segment::create(&dir, SEGMENT_NAME, dim)?
         };
 
@@ -144,6 +154,11 @@ impl Shard {
     }
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Read access to the underlying segment.
+    pub fn segment_ref(&self) -> &Segment {
+        &self.segment
     }
 
     /// Mutable access to the underlying segment for CRUD (`insert`/`get`/`delete`/`recall`).

@@ -18,10 +18,20 @@ Being precise here matters more than sounding strong.
 
 ### Integrity + authenticity (what the signing layer gives you)
 
-Records can be signed with **ML-DSA-65 (NIST FIPS 204)**, a post-quantum lattice
-signature. The property is *tamper-evidence and authorship*: an attacker who can write to
-the database cannot forge a record that verifies, because the signing key is never in the
-database.
+Every record the engine writes is signed with **ML-DSA-65 (NIST FIPS 204)**, a post-quantum
+lattice signature (ML-DSA-87 can be chosen per tenant). There is no setting that turns this off.
+The property is *tamper-evidence and authorship*: an attacker who can write to the database
+cannot forge a record that verifies, because the signing key is never in the database.
+
+A signature covers the whole record: text, vector, relationships, times, the slot it sits in,
+whether it was superseded or deleted, the tenant and the store it belongs to. It cannot be moved
+to another tenant or another record. A deletion leaves a signed tombstone. The signed entry is
+written and flushed to `shard.ledger` through the write log `shard.wal` before the record changes,
+so a crash does not leave an unsigned record behind. `icarus verify --org <name>` checks the whole
+store and exits with code 2 when anything does not match.
+
+Records written by 0.1.x keep their old, narrower signatures (text and slot number only) until the
+store is migrated.
 
 - Secret signing keys are stored only encrypted, in a key vault made by `icarus init`: data
   keys and signing seeds are sealed with AES-256-GCM-SIV under a key that comes from the OS key
@@ -32,16 +42,25 @@ database.
 
 ### Known limitations of the signing layer
 
+- **A removed store file or an older copy of the whole folder is not detected yet.** Someone who
+  can write to the data folder can put back an earlier, correctly signed state of it, or remove
+  records together with their ledger entries. A signed manifest and an anchor outside the folder
+  are planned for this.
+- **Signed is not true.** A signature proves who wrote a record and that it did not change, not
+  that what it says is correct.
+- **The search indexes are derived and not signed** (`shard.mnsw`, compressed codes). Changing
+  them can change which records a search returns, not what a returned record says.
 - **A swapped vault is only detected with the fingerprint pin.** Someone who can write to
   `~/.icarus/keys` can replace the whole vault with their own. Set `ICARUS_ROOT_FINGERPRINT` to
   the fingerprint `icarus init` printed, and keep it elsewhere.
 - **A process running as you can use your keys.** With an unattended key source (keychain, key
   file, `ICARUS_PASSPHRASE`), code running as your user can sign. The vault protects keys at
   rest, not against a compromised account.
-- **A write and its signature are two steps.** A write is refused up front when the keys cannot
-  be opened. A crash or disk error between storing a record and writing its signature can still
-  leave that record unsigned, so verify explicitly if you depend on it.
-- **Signing can be switched off** with `signing.disabled` in `config.json`.
+- **The background daemon keeps the unlocked keys in memory.** With a passphrase vault it signs
+  only for a caller that presents the passphrase with the write, and it does not keep the
+  passphrase in its environment. The passphrase goes over the loopback interface only, after the
+  daemon has proved it holds the daemon token. With a keychain or key file source, any process
+  that can read the daemon token can ask the daemon to write.
 
 ### NOT provided
 

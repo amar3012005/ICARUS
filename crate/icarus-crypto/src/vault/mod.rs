@@ -100,6 +100,29 @@ pub fn exists(dir: &Path) -> bool {
     dir.join(FILE).exists()
 }
 
+fn set_var(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
+/// Where the vault lives unless the caller says otherwise: `$ICARUS_HOME/keys` (or
+/// `$MNEME_HOME/keys`), else `.icarus/keys` in the home folder.
+pub fn default_dir() -> Option<PathBuf> {
+    let home = set_var("ICARUS_HOME")
+        .or_else(|| set_var("MNEME_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            set_var("HOME")
+                .or_else(|| set_var("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".icarus"))
+        })?;
+    Some(home.join("keys"))
+}
+
+/// The root fingerprint the caller expects (`ICARUS_ROOT_FINGERPRINT`).
+pub fn pin_from_env() -> Option<String> {
+    set_var("ICARUS_ROOT_FINGERPRINT").and_then(|v| v.into_string().ok())
+}
+
 /// A signature and the key that made it.
 #[derive(Debug, Clone)]
 pub struct Signed {
@@ -660,6 +683,19 @@ impl Vault {
             let id = &loaded.bundle.vault_id;
             add_tenant(kek, id, tenant, Algorithm::MlDsa65, bundle, secrets)
         })
+    }
+
+    /// The id and algorithm of the key that signs `tenant`'s next record, creating the tenant's
+    /// keys on first use. A writer needs both before it can build the bytes to be signed.
+    pub fn signing_key(&mut self, tenant: &str) -> Result<(String, Algorithm)> {
+        self.ensure_tenant(tenant)?;
+        self.cache
+            .bundle
+            .tenants
+            .get(tenant)
+            .and_then(|t| t.signing_keys.iter().rev().find(|k| k.active))
+            .map(|k| (k.key_id.clone(), k.alg))
+            .ok_or_else(|| Error::Tampered(format!("tenant {tenant}: no active signing key")))
     }
 
     pub fn sign_record(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {

@@ -6,8 +6,9 @@
 pub mod vault;
 
 use icarus_harness as harness;
+use icarus_ledger::{EnvSigner, KeyLocation, RecordSigner, SignedShard, SlotStatus};
 use mneme_bm25::{bm25_search, Bm25Doc, Bm25Params};
-use mseg::{Filter, MemoryInput, Shard};
+use mseg::{Filter, MemoryInput};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::collections::hash_map::DefaultHasher;
@@ -830,14 +831,52 @@ pub struct RecordPage {
     pub next_slot: u32,
 }
 
-/// A per-org mneme store (wraps one `.amr` shard).
+/// What the signature ledger says about one slot.
+#[napi(object)]
+pub struct SlotCheck {
+    /// `verified`, `unsigned` or `failed`.
+    pub status: String,
+    pub key_id: Option<String>,
+    pub alg: Option<String>,
+    pub generation: Option<f64>,
+    /// The slot holds a signed deletion.
+    pub deleted: bool,
+    pub reason: Option<String>,
+}
+
+#[napi(object)]
+pub struct SlotFailure {
+    pub slot_id: u32,
+    pub reason: String,
+}
+
+/// Every slot of a store checked against its signature ledger.
+#[napi(object)]
+pub struct StoreCheck {
+    pub ok: bool,
+    pub verified: u32,
+    pub deleted: u32,
+    pub unsigned: Vec<u32>,
+    pub failures: Vec<SlotFailure>,
+    pub store_error: Option<String>,
+    /// Written by 0.1.x: readable, not writable until migrated.
+    pub legacy: bool,
+}
+
+fn reason<E: std::fmt::Display>(e: E) -> Error {
+    Error::from_reason(e.to_string())
+}
+
+/// A per-org mneme store (wraps one `.amr` shard). Every write is signed before it is
+/// committed; there is no way to write through this class without the tenant's signing key.
 ///
 /// Holds a native id→slot index (u64 hash of the record's JSON `id` → candidate slots) so JS
 /// never needs an in-heap Map of every record — the index costs ~24 bytes/record in Rust
 /// (no GC pressure) vs ~1-2KB/record for parsed JS objects, which was the scale wall.
 #[napi]
 pub struct MnemeStore {
-    shard: Shard,
+    shard: SignedShard,
+    signer: Box<dyn RecordSigner>,
     dim: usize,
     id_index: HashMap<u64, Vec<u32>>,
 }
@@ -848,10 +887,15 @@ impl MnemeStore {
     /// Builds the id→slot index with one mmap scan of live slots.
     #[napi(factory)]
     pub fn open(data_root: String, org_id: String, dim: u32) -> Result<Self> {
-        let shard = Shard::open(&PathBuf::from(data_root), &org_id, dim as usize)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let data_root = PathBuf::from(data_root);
+        let keys = KeyLocation::from_env().map_err(reason)?;
+        // Until a vault is attached, one is opened on the first write from the environment
+        // (ICARUS_PASSPHRASE, key file or OS key store). Reading needs no secret.
+        let signer = Box::new(EnvSigner::new(keys.clone(), &data_root));
+        let shard = SignedShard::open(&data_root, &org_id, dim as usize, keys).map_err(reason)?;
         let mut store = MnemeStore {
             shard,
+            signer,
             dim: dim as usize,
             id_index: HashMap::new(),
         };
@@ -861,10 +905,9 @@ impl MnemeStore {
 
     fn rebuild_id_index(&mut self) -> Result<()> {
         self.id_index.clear();
-        let seg = self.shard.segment();
-        let n = seg.slot_count();
+        let n = self.shard.slot_count();
         for idx in 0..n {
-            if let Ok(hit) = seg.get(idx) {
+            if let Ok(hit) = self.shard.get(idx) {
                 if let Some(id) = extract_id(&hit.text) {
                     let h = hash_id(id);
                     self.id_index.entry(h).or_default().push(idx);
@@ -884,19 +927,86 @@ impl MnemeStore {
         }
     }
 
-    fn index_remove_slot(&mut self, slot: u32) {
-        // Read the slot's text to find its id (cheap single-slot read), then unlink.
-        if let Ok(hit) = self.shard.segment().get(slot) {
-            if let Some(id) = extract_id(&hit.text) {
-                let h = hash_id(id);
-                if let Some(v) = self.id_index.get_mut(&h) {
-                    v.retain(|s| *s != slot);
-                    if v.is_empty() {
-                        self.id_index.remove(&h);
-                    }
-                }
+    /// The index key of the record in `slot`, read before a write that may move it.
+    fn index_key(&mut self, slot: u32) -> Option<u64> {
+        let hit = self.shard.get(slot).ok()?;
+        extract_id(&hit.text).map(hash_id)
+    }
+
+    /// Forget `slot` under `key`. Only after the write succeeded: a refused write must leave the
+    /// record findable.
+    fn index_remove(&mut self, key: Option<u64>, slot: u32) {
+        let Some(h) = key else { return };
+        if let Some(v) = self.id_index.get_mut(&h) {
+            v.retain(|s| *s != slot);
+            if v.is_empty() {
+                self.id_index.remove(&h);
             }
         }
+    }
+
+    /// Sign with an already opened vault (the CLI asks for a passphrase, the engine never does).
+    #[napi]
+    pub fn attach_vault(&mut self, vault: &vault::KeyVault) {
+        self.signer = Box::new(vault.shared());
+    }
+
+    /// Check one slot: its content, its signed place and the signature.
+    #[napi]
+    pub fn verify_slot(&mut self, slot_id: u32) -> Result<SlotCheck> {
+        let mut out = SlotCheck {
+            status: String::new(),
+            key_id: None,
+            alg: None,
+            generation: None,
+            deleted: false,
+            reason: None,
+        };
+        match self.shard.verify_slot(slot_id).map_err(reason)? {
+            SlotStatus::Verified {
+                key_id,
+                alg,
+                generation,
+                deleted,
+            } => {
+                out.status = "verified".into();
+                out.key_id = Some(key_id);
+                out.alg = Some(alg.name().into());
+                out.generation = Some(generation as f64);
+                out.deleted = deleted;
+            }
+            SlotStatus::Unsigned => out.status = "unsigned".into(),
+            SlotStatus::Failed(why) => {
+                out.status = "failed".into();
+                out.reason = Some(why);
+            }
+        }
+        Ok(out)
+    }
+
+    /// True for a store written by 0.1.x: no signed ledger yet, so it opens for reading only.
+    #[napi]
+    pub fn is_legacy(&self) -> bool {
+        self.shard.is_legacy()
+    }
+
+    /// Check every slot of the store against the signature ledger.
+    #[napi]
+    pub fn verify_all(&mut self) -> Result<StoreCheck> {
+        let report = self.shard.verify_all().map_err(reason)?;
+        Ok(StoreCheck {
+            ok: report.ok(),
+            verified: report.verified,
+            deleted: report.deleted,
+            unsigned: report.unsigned,
+            failures: report
+                .failures
+                .into_iter()
+                .map(|(slot_id, reason)| SlotFailure { slot_id, reason })
+                .collect(),
+            store_error: report.store_error,
+            legacy: report.legacy,
+        })
     }
 
     /// Insert a memory (text + embedding). `valid_from` is nanoseconds (0 = unspecified).
@@ -913,11 +1023,7 @@ impl MnemeStore {
         }
         let mut m = MemoryInput::new(text.clone(), v);
         m.valid_from = valid_from;
-        let slot = self
-            .shard
-            .segment()
-            .insert(m)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let slot = self.shard.insert(self.signer.as_mut(), m).map_err(reason)?;
         self.index_add(&text, slot);
         Ok(slot)
     }
@@ -943,11 +1049,7 @@ impl MnemeStore {
         let mut m = MemoryInput::new(text.clone(), v);
         m.valid_from = valid_from;
         m.layer = layer;
-        let slot = self
-            .shard
-            .segment()
-            .insert(m)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let slot = self.shard.insert(self.signer.as_mut(), m).map_err(reason)?;
         self.index_add(&text, slot);
         Ok(slot)
     }
@@ -956,7 +1058,6 @@ impl MnemeStore {
     #[napi]
     pub fn enable_hnsw(&mut self) -> Result<()> {
         self.shard
-            .segment()
             .enable_hnsw()
             .map_err(|e| Error::from_reason(e.to_string()))
     }
@@ -971,17 +1072,13 @@ impl MnemeStore {
     /// per-request path. Safe to call again later (e.g. after significant growth) to retrain.
     #[napi]
     pub fn train_pq(&mut self, seed: f64) -> Result<()> {
-        self.shard
-            .segment()
-            .train_pq(seed as u64)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
-        Ok(())
+        self.shard.train_pq(seed as u64).map_err(reason)
     }
 
     /// True if `train_pq()` has run at least once for this shard.
     #[napi]
     pub fn pq_trained(&mut self) -> bool {
-        self.shard.segment().pq_trained()
+        self.shard.pq_trained()
     }
 
     /// PQ/ADC-backed recall — an alternative to `recall()`'s HNSW/brute path with a different
@@ -999,7 +1096,7 @@ impl MnemeStore {
     /// primitive should never guess which search the caller wanted.
     #[napi]
     pub fn recall_pq(&mut self, query: Float32Array, top_k: u32) -> Result<Vec<MnemeHit>> {
-        if !self.shard.segment().pq_trained() {
+        if !self.shard.pq_trained() {
             return Err(Error::from_reason(
                 "recall_pq: no PQ codebook trained yet — call train_pq() first (see pq_trained())"
                     .to_string(),
@@ -1008,7 +1105,6 @@ impl MnemeStore {
         let q: Vec<f32> = query.to_vec();
         let hits = self
             .shard
-            .segment()
             .recall_pq(&q, &Filter::default(), top_k as usize)
             .map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(hits
@@ -1027,7 +1123,6 @@ impl MnemeStore {
         let q: Vec<f32> = query.to_vec();
         let hits = self
             .shard
-            .segment()
             .recall(&q, &Filter::default(), top_k as usize)
             .map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(hits
@@ -1057,7 +1152,6 @@ impl MnemeStore {
         };
         let hits = self
             .shard
-            .segment()
             .recall(&q, &filter, top_k as usize)
             .map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(hits
@@ -1075,9 +1169,8 @@ impl MnemeStore {
     #[napi]
     pub fn add_edge(&mut self, slot_id: u32, target: u32, edge_type: u8, weight: u8) -> Result<()> {
         self.shard
-            .segment()
-            .add_edge(slot_id, target, edge_type, weight)
-            .map_err(|e| Error::from_reason(e.to_string()))
+            .add_edge(self.signer.as_mut(), slot_id, target, edge_type, weight)
+            .map_err(reason)
     }
 
     /// Typed graph traversal from `seed`, following ONLY `edge_type`, up to `max_hops`. Returns
@@ -1085,7 +1178,6 @@ impl MnemeStore {
     #[napi]
     pub fn traverse_typed(&mut self, seed: u32, edge_type: u8, max_hops: u8) -> Result<Vec<u32>> {
         self.shard
-            .segment()
             .traverse_typed(&[seed], edge_type, max_hops)
             .map_err(|e| Error::from_reason(e.to_string()))
     }
@@ -1097,7 +1189,6 @@ impl MnemeStore {
     pub fn as_of(&mut self, head_slot: u32, txn_time: i64) -> Result<i64> {
         let r = self
             .shard
-            .segment()
             .as_of(head_slot, txn_time)
             .map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(r.map(|s| s as i64).unwrap_or(-1))
@@ -1116,11 +1207,7 @@ impl MnemeStore {
         let mut m = MemoryInput::new(text.clone(), vector.to_vec());
         m.created_at = Some(created_at);
         m.valid_from = valid_from;
-        let slot = self
-            .shard
-            .segment()
-            .insert(m)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let slot = self.shard.insert(self.signer.as_mut(), m).map_err(reason)?;
         self.index_add(&text, slot);
         Ok(slot)
     }
@@ -1140,13 +1227,13 @@ impl MnemeStore {
         let mut m = MemoryInput::new(text.clone(), vector.to_vec());
         m.created_at = Some(created_at);
         m.valid_from = valid_from;
-        // Same record id moves to the new slot — unlink the old mapping first.
-        self.index_remove_slot(old_slot);
+        // The same record id moves to the new slot.
+        let key = self.index_key(old_slot);
         let slot = self
             .shard
-            .segment()
-            .update(old_slot, m)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
+            .update(self.signer.as_mut(), old_slot, m)
+            .map_err(reason)?;
+        self.index_remove(key, old_slot);
         self.index_add(&text, slot);
         Ok(slot)
     }
@@ -1154,11 +1241,12 @@ impl MnemeStore {
     /// Delete (tombstone) a memory by slot id.
     #[napi]
     pub fn delete(&mut self, slot_id: u32) -> Result<()> {
-        self.index_remove_slot(slot_id);
+        let key = self.index_key(slot_id);
         self.shard
-            .segment()
-            .delete(slot_id)
-            .map_err(|e| Error::from_reason(e.to_string()))
+            .delete(self.signer.as_mut(), slot_id)
+            .map_err(reason)?;
+        self.index_remove(key, slot_id);
+        Ok(())
     }
 
     /// Rewrite a live slot's record TEXT in place (vector/layer/temporal/edges untouched) —
@@ -1167,11 +1255,11 @@ impl MnemeStore {
     #[napi]
     pub fn rewrite_text(&mut self, slot_id: u32, text: String) -> Result<()> {
         // The id may (rarely) change with the rewrite — remap defensively.
-        self.index_remove_slot(slot_id);
+        let key = self.index_key(slot_id);
         self.shard
-            .segment()
-            .rewrite_text(slot_id, &text)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
+            .rewrite_text(self.signer.as_mut(), slot_id, &text)
+            .map_err(reason)?;
+        self.index_remove(key, slot_id);
         self.index_add(&text, slot_id);
         Ok(())
     }
@@ -1190,7 +1278,7 @@ impl MnemeStore {
         // the greatest live matching slot, independent of candidate insertion order.
         let mut latest = None;
         for slot in candidates {
-            if let Ok(hit) = self.shard.segment().get(slot) {
+            if let Ok(hit) = self.shard.get(slot) {
                 if extract_id(&hit.text) == Some(id.as_str()) {
                     latest = Some(latest.map_or(slot, |previous: u32| previous.max(slot)));
                 }
@@ -1203,7 +1291,6 @@ impl MnemeStore {
     #[napi]
     pub fn slot_text(&mut self, slot_id: u32) -> Result<String> {
         self.shard
-            .segment()
             .get(slot_id)
             .map(|h| h.text)
             .map_err(|e| Error::from_reason(e.to_string()))
@@ -1213,12 +1300,11 @@ impl MnemeStore {
     /// slot to resume from (u32::MAX when done). O(page) JS heap instead of O(shard).
     #[napi]
     pub fn records_page(&mut self, from_slot: u32, limit: u32) -> Result<RecordPage> {
-        let seg = self.shard.segment();
-        let n = seg.slot_count();
+        let n = self.shard.slot_count();
         let mut rows = Vec::with_capacity(limit as usize);
         let mut idx = from_slot;
         while idx < n && rows.len() < limit as usize {
-            if let Ok(hit) = seg.get(idx) {
+            if let Ok(hit) = self.shard.get(idx) {
                 rows.push(RecordRow {
                     slot_id: idx,
                     text: hit.text,
@@ -1247,11 +1333,10 @@ impl MnemeStore {
     /// corpora is a further step, not this one.
     #[napi]
     pub fn bm25_search(&mut self, query: String, top_k: u32) -> Result<Vec<MnemeHit>> {
-        let seg = self.shard.segment();
-        let n = seg.slot_count();
+        let n = self.shard.slot_count();
         let mut rows: Vec<(u32, String)> = Vec::new();
         for idx in 0..n {
-            if let Ok(hit) = seg.get(idx) {
+            if let Ok(hit) = self.shard.get(idx) {
                 rows.push((idx, hit.text));
             }
         }
@@ -1278,7 +1363,7 @@ impl MnemeStore {
     /// Number of live memories in the shard.
     #[napi]
     pub fn live_count(&mut self) -> u32 {
-        self.shard.segment().live_count()
+        self.shard.live_count()
     }
 
     /// Read a slot's typed edges (target, type, weight) — for reconstructing relationship records.
@@ -1286,7 +1371,6 @@ impl MnemeStore {
     pub fn slot_edges(&mut self, slot: u32) -> Result<Vec<EdgeRow>> {
         let edges = self
             .shard
-            .segment()
             .slot_edges(slot)
             .map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(edges
@@ -1303,12 +1387,11 @@ impl MnemeStore {
     /// this once on open to hydrate all records from `.amr` — making `.amr` the relational store.
     #[napi]
     pub fn all_records(&mut self) -> Result<Vec<RecordRow>> {
-        let seg = self.shard.segment();
-        let n = seg.slot_count();
+        let n = self.shard.slot_count();
         let mut out = Vec::with_capacity(n as usize);
         for idx in 0..n {
             // get() returns Err for tombstoned/empty slots — skip those, keep the live ones.
-            if let Ok(hit) = seg.get(idx) {
+            if let Ok(hit) = self.shard.get(idx) {
                 out.push(RecordRow {
                     slot_id: idx,
                     text: hit.text,
@@ -1322,19 +1405,12 @@ impl MnemeStore {
     /// A maintenance op — run when the shard is idle.
     #[napi]
     pub fn compact(&mut self) -> Result<f64> {
-        self.shard
-            .segment()
-            .compact()
-            .map(|n| n as f64)
-            .map_err(|e| Error::from_reason(e.to_string()))
+        self.shard.compact().map(|n| n as f64).map_err(reason)
     }
 
     /// Flush to disk.
     #[napi]
     pub fn flush(&mut self) -> Result<()> {
-        self.shard
-            .segment()
-            .flush()
-            .map_err(|e| Error::from_reason(e.to_string()))
+        self.shard.flush().map_err(reason)
     }
 }

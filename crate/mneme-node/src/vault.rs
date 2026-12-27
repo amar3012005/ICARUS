@@ -5,6 +5,7 @@
 //! files and OS key store entries are read here too.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use icarus_crypto::sig::Algorithm;
 use icarus_crypto::vault::{self, Credentials, Error as VaultError, Loaded, NewSource, Vault};
@@ -239,8 +240,21 @@ impl From<vault::Signed> for SignedRecord {
 /// An opened vault. Signs; never gives out a key.
 #[napi]
 pub struct KeyVault {
-    inner: Vault,
+    inner: Arc<Mutex<Vault>>,
     apart_from: Vec<PathBuf>,
+}
+
+impl KeyVault {
+    /// The same opened vault, for a store to sign with.
+    pub(crate) fn shared(&self) -> Arc<Mutex<Vault>> {
+        Arc::clone(&self.inner)
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Vault>> {
+        self.inner
+            .lock()
+            .map_err(|_| Error::from_reason("the vault is unusable: open it again"))
+    }
 }
 
 #[napi]
@@ -253,18 +267,21 @@ impl KeyVault {
         let apart_from = paths(apart_from);
         let creds = credentials(&path, interactive)?;
         let inner = Vault::open(&path, &creds, &apart_from, pin().as_deref()).map_err(fail)?;
-        Ok(Self { inner, apart_from })
+        Ok(Self {
+            inner: Arc::new(Mutex::new(inner)),
+            apart_from,
+        })
     }
 
     /// Create the tenant's keys now if it has none.
     #[napi]
     pub fn ensure_tenant(&mut self, tenant: String) -> Result<()> {
-        self.inner.ensure_tenant(&tenant).map_err(fail)
+        self.lock()?.ensure_tenant(&tenant).map_err(fail)
     }
 
     #[napi]
     pub fn sign_record(&mut self, tenant: String, payload: Buffer) -> Result<SignedRecord> {
-        self.inner
+        self.lock()?
             .sign_record(&tenant, &payload)
             .map(Into::into)
             .map_err(fail)
@@ -272,7 +289,7 @@ impl KeyVault {
 
     #[napi]
     pub fn sign_checkpoint(&mut self, payload: Buffer) -> Result<SignedRecord> {
-        self.inner
+        self.lock()?
             .sign_checkpoint(&payload)
             .map(Into::into)
             .map_err(fail)
@@ -289,7 +306,7 @@ impl KeyVault {
                 )))
             })?),
         };
-        self.inner.rotate_signing_key(&tenant, alg).map_err(fail)
+        self.lock()?.rotate_signing_key(&tenant, alg).map_err(fail)
     }
 
     /// Change where the key-encryption key comes from (or the passphrase, read from
@@ -302,7 +319,7 @@ impl KeyVault {
         interactive: bool,
     ) -> Result<String> {
         let new = new_source(&source, key_file, NEW_PASSPHRASE, interactive)?;
-        self.inner
+        self.lock()?
             .rewrap(&new, &self.apart_from)
             .map(|s| s.kind().to_string())
             .map_err(fail)

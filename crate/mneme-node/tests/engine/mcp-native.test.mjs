@@ -166,7 +166,7 @@ test('compact second-brain toolkit preserves local revisions and evidence withou
   const home = join(root, 'home');
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, 'config.json'), JSON.stringify({ dataRoot: join(home, 'data'), dim: 1024,
-    embeddings: { disabled: true }, llm: { disabled: true }, signing: { disabled: true }, telemetry: { enabled: false } }));
+    embeddings: { disabled: true }, llm: { disabled: true }, telemetry: { enabled: false } }));
   try {
     const env = { ICARUS_HOME: home, ICARUS_MCP_LEGACY_TOOLS: '', OPENROUTER_API_KEY: '', LITELLM_API_KEY: '', HIVEMIND_API_KEY: '' };
     let mcp = startMcp(env);
