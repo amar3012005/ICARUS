@@ -775,6 +775,7 @@ function restartUpdatedSession() {
 }
 
 async function run() {
+  require('./cli-lib.js').setAuditSource('tui');
   const keys = require('./keys.js');
   try {
     if (keys.needsPassphrase()) {

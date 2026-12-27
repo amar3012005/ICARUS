@@ -24,6 +24,14 @@ const {
   deleteOrgShard,
   verifySlot,
   verifyStore,
+  setAuditSource,
+  withAuditSource,
+  auditVerify,
+  auditList,
+  auditCheckpoint,
+  anchorExport,
+  anchorCheck,
+  anchorAccept,
 } = require('./cli-lib.js');
 const keys = require('./keys.js');
 const { WRITE_OPERATIONS, daemonProof, daemonToken } = require('./daemon-client.js');
@@ -31,7 +39,7 @@ const { WRITE_OPERATIONS, daemonProof, daemonToken } = require('./daemon-client.
 // Bump only when the daemon RPC contract changes incompatibly.  A CLI must never reuse an
 // older daemon simply because its /health endpoint answers: old daemons may ignore the
 // repository-scoped cfg sent over RPC and silently route a save to a different shard.
-const DAEMON_PROTOCOL = 5;
+const DAEMON_PROTOCOL = 6;
 
 const DEFAULT_PORT = Number(process.env.ICARUS_DAEMON_PORT || 8137);
 
@@ -43,6 +51,9 @@ function paths(cfg) {
     portFile: path.join(dir, 'daemon.port'),
   };
 }
+
+// What a client may name itself as in the audit log.
+const CLIENT_SOURCES = new Set(['cli', 'mcp', 'tui', 'node']);
 
 const writeTails = new Map();
 function serializeWrite(org, operation) {
@@ -63,6 +74,12 @@ async function executeMemoryOperation(operation, args = {}, cfg) {
     case 'status': return statusReport(cfg);
     case 'verify_slot': return verifySlot(args.slot_id, cfg, org);
     case 'verify_store': return verifyStore(cfg, org);
+    case 'audit_verify': return auditVerify(cfg, org);
+    case 'audit_list': return auditList(cfg, org, args.from, args.limit);
+    case 'audit_checkpoint': return auditCheckpoint(cfg, org);
+    case 'anchor_export': return anchorExport(cfg, org);
+    case 'anchor_check': return anchorCheck(cfg, org, args.anchor);
+    case 'anchor_accept': return anchorAccept(cfg, org);
     case 'rich_org_stats': return richOrgStats(org, cfg);
     case 'delete_org': return deleteOrgShard(cfg, org);
     case 'ingest': return ingestDir(args.dir, org, cfg);
@@ -81,7 +98,7 @@ async function executeMemoryOperation(operation, args = {}, cfg) {
     case 'list_structured': return listStructuredMemories(org, cfg, args.options || {});
     case 'history': return require('./memory-history.js').queryHistory(openStore(cfg, org), args.action, args);
     case 'update_structured': return updateStructuredMemory(args.memory_id, args.patch || {}, org, cfg);
-    case 'delete_structured': return deleteStructuredMemory(args.memory_id, args.reason, org, cfg);
+    case 'delete_structured': return deleteStructuredMemory(args.memory_id, org, cfg);
     case 'traverse_structured': return traverseStructuredGraph(args.memory_id, org, cfg, args.options || {});
     case 'recall_by_tags': return recallByTags(args.query, org, cfg, args.options || {});
     case 'train_pq': {
@@ -154,10 +171,11 @@ function createServer(cfg) {
         return;
       }
       if (req.method === 'POST' && url.pathname === '/rpc') {
-        const { operation, args, cfg: requestCfg, auth } = await readJsonBody(req);
+        const { operation, args, cfg: requestCfg, auth, source } = await readJsonBody(req);
         if (!operation || typeof operation !== 'string') return send(res, 400, { error: 'operation is required' });
         const activeCfg = requestCfg && typeof requestCfg === 'object' ? requestCfg : cfg;
-        const run = () => executeMemoryOperation(operation, args || {}, activeCfg);
+        const run = () => withAuditSource(CLIENT_SOURCES.has(source) ? source : 'daemon',
+          () => executeMemoryOperation(operation, args || {}, activeCfg));
         const value = WRITE_OPERATIONS.has(operation)
           ? await serializeWrite(opOrg(args || {}), () => keys.asCaller(activeCfg, auth, run))
           : await run();
@@ -202,6 +220,7 @@ function run(port) {
   // This process writes for others: it keeps no passphrase and asks each writer for theirs.
   delete process.env.ICARUS_PASSPHRASE;
   keys.serveCallers();
+  setAuditSource('daemon');
   const cfg = loadCfg();
   const server = createServer(cfg);
   const p = paths(cfg);

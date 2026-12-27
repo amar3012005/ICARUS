@@ -19,7 +19,9 @@
 #![allow(clippy::useless_conversion)]
 
 use icarus_crypto::vault::{self, Credentials, NewSource};
-use icarus_ledger::{EnvSigner, KeyLocation, SignedShard, SlotStatus};
+use icarus_ledger::{
+    Anchor, AnchorPlace, AnchorStatus, EnvSigner, KeyLocation, SignedShard, SlotStatus,
+};
 use mneme_bm25::{bm25_search, Bm25Doc, Bm25Params};
 use mseg::{Filter as MsegFilter, MemoryInput};
 use pyo3::exceptions::PyValueError;
@@ -32,6 +34,27 @@ use zeroize::Zeroizing;
 /// corrupt shard, tombstoned slot), not "an error occurred".
 fn to_py_err<E: std::fmt::Display>(e: E) -> PyErr {
     PyValueError::new_err(e.to_string())
+}
+
+/// What the rollback anchor says, as `status` (`matches`, `rolled_back` or `not_checked`) with
+/// `write` (the last write the anchor saw) or `reason`.
+fn rollback_dict<'py>(py: Python<'py>, status: &AnchorStatus) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    match status {
+        AnchorStatus::Matches { epoch } => {
+            out.set_item("status", "matches")?;
+            out.set_item("write", *epoch)?;
+        }
+        AnchorStatus::RolledBack(why) => {
+            out.set_item("status", "rolled_back")?;
+            out.set_item("reason", why)?;
+        }
+        AnchorStatus::NotChecked(why) => {
+            out.set_item("status", "not_checked")?;
+            out.set_item("reason", why)?;
+        }
+    }
+    Ok(out)
 }
 
 /// One recall or BM25 hit.
@@ -94,11 +117,13 @@ impl MnemeStore {
                 pin: std::env::var("ICARUS_ROOT_FINGERPRINT")
                     .ok()
                     .filter(|v| !v.is_empty()),
+                anchors: AnchorPlace::from_env(),
             },
             None => KeyLocation::from_env().map_err(to_py_err)?,
         };
         let signer = EnvSigner::new(keys.clone(), &data_root);
-        let shard = SignedShard::open(&data_root, &org_id, dim, keys).map_err(to_py_err)?;
+        let mut shard = SignedShard::open(&data_root, &org_id, dim, keys).map_err(to_py_err)?;
+        shard.set_source("python").map_err(to_py_err)?;
         Ok(MnemeStore { shard, signer, dim })
     }
 
@@ -129,7 +154,9 @@ impl MnemeStore {
         Ok(out)
     }
 
-    /// Check every slot against the signature ledger.
+    /// Check every slot against the signature ledger, the audit log and the rollback anchor.
+    /// `ok` is false if anything was changed, cut or rolled back. A missing anchor does not
+    /// make `ok` false: look at `rollback["status"]`.
     fn verify_all<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let report = self.shard.verify_all().map_err(to_py_err)?;
         let out = PyDict::new(py);
@@ -140,7 +167,84 @@ impl MnemeStore {
         out.set_item("failures", report.failures)?;
         out.set_item("store_error", report.store_error)?;
         out.set_item("legacy", report.legacy)?;
+        match report.audit {
+            Some(audit) => {
+                let log = PyDict::new(py);
+                log.set_item("entries", audit.entries)?;
+                log.set_item("checkpointed", audit.checkpointed)?;
+                log.set_item("failures", audit.failures)?;
+                out.set_item("audit", log)?;
+            }
+            None => out.set_item("audit", py.None())?,
+        }
+        out.set_item("rollback", rollback_dict(py, &report.rollback)?)?;
         Ok(out)
+    }
+
+    /// The writes from number `from_write` on, at most `limit`, as the audit log records them.
+    /// `verify_all()` checks their signatures.
+    #[pyo3(signature = (from_write=1, limit=100))]
+    fn audit_entries<'py>(
+        &mut self,
+        py: Python<'py>,
+        from_write: u64,
+        limit: usize,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let entries = self
+            .shard
+            .audit_entries(from_write, limit)
+            .map_err(to_py_err)?;
+        entries
+            .into_iter()
+            .map(|e| {
+                let out = PyDict::new(py);
+                out.set_item("write", e.seq)?;
+                out.set_item("time_ns", e.at)?;
+                out.set_item("op", e.op.name())?;
+                out.set_item("source", e.source)?;
+                out.set_item("key_id", e.key_id)?;
+                out.set_item("alg", e.alg.name())?;
+                out.set_item(
+                    "slots",
+                    e.changes.iter().map(|t| t.slot).collect::<Vec<_>>(),
+                )?;
+                Ok(out)
+            })
+            .collect()
+    }
+
+    /// Sign the head of the audit log with the SLH-DSA checkpoint key. Returns the number of
+    /// the last write now covered. Done by itself every 1024 writes.
+    fn audit_checkpoint(&mut self) -> PyResult<u64> {
+        self.shard
+            .audit_checkpoint(&mut self.signer)
+            .map_err(to_py_err)
+    }
+
+    /// The rollback anchor of the store as it is now, as JSON, to keep somewhere else.
+    fn anchor_export(&mut self) -> PyResult<String> {
+        Ok(self.shard.anchor_export().map_err(to_py_err)?.to_json())
+    }
+
+    /// Compare the store with an anchor exported earlier. Returns a dict like
+    /// `verify_all()["rollback"]`.
+    fn anchor_check<'py>(&mut self, py: Python<'py>, anchor: &str) -> PyResult<Bound<'py, PyDict>> {
+        let anchor = Anchor::parse(anchor.as_bytes()).map_err(to_py_err)?;
+        let status = self.shard.check_anchor(&anchor).map_err(to_py_err)?;
+        rollback_dict(py, &status)
+    }
+
+    /// Accept the store as it is although the anchor had seen a later or different state, for
+    /// example after restoring a backup on purpose. The audit log records the decision.
+    fn anchor_accept(&mut self) -> PyResult<()> {
+        self.shard
+            .anchor_accept(&mut self.signer)
+            .map_err(to_py_err)
+    }
+
+    /// The number of the last write and the head of the audit log, in hex.
+    fn position(&self) -> (u64, String) {
+        self.shard.position()
     }
 
     /// Insert a memory (text + embedding). `valid_from` is nanoseconds since epoch (0 =

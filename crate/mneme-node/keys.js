@@ -42,7 +42,12 @@ function serveCallers() { servesCallers = true; }
 /** Run `operation` for a caller. With a passphrase vault the caller's passphrase is checked by the
  * vault itself the first time, and against that one afterwards. It is not kept. */
 function asCaller(cfg, passphrase, operation) {
-  if (status()?.source !== 'passphrase') return operation();
+  if (status()?.source !== 'passphrase') {
+    // Open the vault again for this write: a key file that was taken away, or a keychain entry
+    // that was removed, must stop the next write and not only the next restart.
+    forget();
+    return operation();
+  }
   if (!passphrase) {
     throw new Error('ICARUS_VAULT_LOCKED: writing needs the passphrase with each request. Set ICARUS_PASSPHRASE, or run in a terminal to be asked.');
   }
@@ -124,10 +129,6 @@ function signRecord(cfg, tenant, payload) {
   return withVault(cfg, (vault) => vault.signRecord(tenant, payload));
 }
 
-function signCheckpoint(cfg, payload) {
-  return withVault(cfg, (vault) => vault.signCheckpoint(payload));
-}
-
 /** `keyId` is absent on signatures written by ICARUS 0.1.x. */
 function verifyRecord(tenant, keyId, payload, signature) {
   return native().vaultVerifyRecord(KEYS_DIR, tenant, keyId || null, payload, signature);
@@ -162,5 +163,5 @@ function needsPassphrase() {
 module.exports = {
   HOME, KEYS_DIR, KEY_SOURCES, allowPrompt, exists, init, status, unlock, forget,
   keychainSupported, recommendedSource, defaultKeyFile, requireSigner, signRecord,
-  signCheckpoint, verifyRecord, verifyCheckpoint, rotate, rewrap, needsPassphrase, serveCallers, asCaller,
+  verifyRecord, verifyCheckpoint, rotate, rewrap, needsPassphrase, serveCallers, asCaller,
 };

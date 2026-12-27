@@ -7,6 +7,7 @@ from mneme_python import init_vault
 def vault(tmp_path, monkeypatch):
     home = tmp_path / "icarus-home"
     monkeypatch.setenv("ICARUS_HOME", str(home))
+    monkeypatch.setenv("ICARUS_ANCHOR_DIR", str(tmp_path / "anchors"))
     monkeypatch.delenv("MNEME_HOME", raising=False)
     monkeypatch.delenv("ICARUS_PASSPHRASE", raising=False)
     monkeypatch.delenv("ICARUS_KEY_FILE", raising=False)

@@ -17,6 +17,7 @@ pub const CTX_BUNDLE: &[u8] = b"icarus.bundle.v1";
 pub const CTX_TRANSITION: &[u8] = b"icarus.transition.v1";
 pub const CTX_RECORD: &[u8] = b"icarus.record.v1";
 pub const CTX_CHECKPOINT: &[u8] = b"icarus.checkpoint.v1";
+pub const CTX_AUDIT: &[u8] = b"icarus.audit.v1";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct VaultFile {

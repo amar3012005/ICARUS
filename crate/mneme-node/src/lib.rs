@@ -6,7 +6,9 @@
 pub mod vault;
 
 use icarus_harness as harness;
-use icarus_ledger::{EnvSigner, KeyLocation, RecordSigner, SignedShard, SlotStatus};
+use icarus_ledger::{
+    Anchor, AnchorStatus, EnvSigner, KeyLocation, RecordSigner, SignedShard, SlotStatus,
+};
 use mneme_bm25::{bm25_search, Bm25Doc, Bm25Params};
 use mseg::{Filter, MemoryInput};
 use napi::bindgen_prelude::*;
@@ -861,6 +863,72 @@ pub struct StoreCheck {
     pub store_error: Option<String>,
     /// Written by 0.1.x: readable, not writable until migrated.
     pub legacy: bool,
+    /// The audit log checked against the store; absent for a store without one.
+    pub audit: Option<AuditCheck>,
+    pub rollback: RollbackCheck,
+}
+
+/// The audit log of a store: its chain, its signatures and its checkpoints.
+#[napi(object)]
+pub struct AuditCheck {
+    pub entries: f64,
+    /// The last write that an SLH-DSA checkpoint covers; 0 when there is none.
+    pub checkpointed: f64,
+    pub failures: Vec<String>,
+}
+
+/// What the rollback anchor says.
+#[napi(object)]
+pub struct RollbackCheck {
+    /// `matches`, `rolled_back` or `not_checked`.
+    pub status: String,
+    /// The last write the anchor saw, when the store matches it.
+    pub write: Option<f64>,
+    pub reason: Option<String>,
+}
+
+impl From<&AnchorStatus> for RollbackCheck {
+    fn from(status: &AnchorStatus) -> Self {
+        let (status, write, reason) = match status {
+            AnchorStatus::Matches { epoch } => ("matches", Some(*epoch as f64), None),
+            AnchorStatus::RolledBack(why) => ("rolled_back", None, Some(why.clone())),
+            AnchorStatus::NotChecked(why) => ("not_checked", None, Some(why.clone())),
+        };
+        RollbackCheck {
+            status: status.into(),
+            write,
+            reason,
+        }
+    }
+}
+
+/// One write as the audit log records it.
+#[napi(object)]
+pub struct AuditRow {
+    pub write: f64,
+    /// Milliseconds since 1970, by the clock of the writer.
+    pub time_ms: f64,
+    pub op: String,
+    pub source: String,
+    pub key_id: String,
+    pub alg: String,
+    pub slots: Vec<u32>,
+}
+
+/// Forget the rollback anchor of a tenant, for a tenant that is deleted on purpose.
+#[napi]
+pub fn forget_anchor(data_root: String, org_id: String) -> Result<()> {
+    let keys = KeyLocation::from_env().map_err(reason)?;
+    icarus_ledger::forget_anchor(&PathBuf::from(data_root), &org_id, &keys.anchors).map_err(reason)
+}
+
+/// Where a write came from, for the audit log. Anything else is refused.
+#[napi]
+pub fn audit_sources() -> Vec<String> {
+    icarus_ledger::audit::SOURCES
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 fn reason<E: std::fmt::Display>(e: E) -> Error {
@@ -892,7 +960,9 @@ impl MnemeStore {
         // Until a vault is attached, one is opened on the first write from the environment
         // (ICARUS_PASSPHRASE, key file or OS key store). Reading needs no secret.
         let signer = Box::new(EnvSigner::new(keys.clone(), &data_root));
-        let shard = SignedShard::open(&data_root, &org_id, dim as usize, keys).map_err(reason)?;
+        let mut shard =
+            SignedShard::open(&data_root, &org_id, dim as usize, keys).map_err(reason)?;
+        shard.set_source("node").map_err(reason)?;
         let mut store = MnemeStore {
             shard,
             signer,
@@ -990,7 +1060,76 @@ impl MnemeStore {
         self.shard.is_legacy()
     }
 
-    /// Check every slot of the store against the signature ledger.
+    /// Name the program that writes, for the audit log: one of `audit_sources()`.
+    #[napi]
+    pub fn set_audit_source(&mut self, source: String) -> Result<()> {
+        self.shard.set_source(&source).map_err(reason)
+    }
+
+    /// The writes from number `from_write` on, at most `limit`, as the audit log records them.
+    /// `verify_all()` checks their signatures.
+    #[napi]
+    pub fn audit_entries(&mut self, from_write: f64, limit: u32) -> Result<Vec<AuditRow>> {
+        let entries = self
+            .shard
+            .audit_entries(from_write as u64, limit as usize)
+            .map_err(reason)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| AuditRow {
+                write: e.seq as f64,
+                time_ms: (e.at / 1_000_000) as f64,
+                op: e.op.name().into(),
+                source: e.source,
+                key_id: e.key_id,
+                alg: e.alg.name().into(),
+                slots: e.changes.iter().map(|t| t.slot).collect(),
+            })
+            .collect())
+    }
+
+    /// The number of the last write.
+    #[napi]
+    pub fn audit_position(&self) -> f64 {
+        self.shard.position().0 as f64
+    }
+
+    /// Sign the head of the audit log with the SLH-DSA checkpoint key. Returns the number of
+    /// the last write now covered. Done by itself every 1024 writes.
+    #[napi]
+    pub fn audit_checkpoint(&mut self) -> Result<f64> {
+        let covered = self
+            .shard
+            .audit_checkpoint(self.signer.as_mut())
+            .map_err(reason)?;
+        Ok(covered as f64)
+    }
+
+    /// The rollback anchor of the store as it is now, as JSON, to keep somewhere else.
+    #[napi]
+    pub fn anchor_export(&mut self) -> Result<String> {
+        Ok(self.shard.anchor_export().map_err(reason)?.to_json())
+    }
+
+    /// Compare the store with an anchor exported earlier.
+    #[napi]
+    pub fn anchor_check(&mut self, anchor: String) -> Result<RollbackCheck> {
+        let anchor = Anchor::parse(anchor.as_bytes()).map_err(reason)?;
+        let status = self.shard.check_anchor(&anchor).map_err(reason)?;
+        Ok(RollbackCheck::from(&status))
+    }
+
+    /// Accept the store as it is although the anchor had seen a later or different state, for
+    /// example after restoring a backup on purpose. The audit log records the decision.
+    #[napi]
+    pub fn anchor_accept(&mut self) -> Result<()> {
+        self.shard
+            .anchor_accept(self.signer.as_mut())
+            .map_err(reason)
+    }
+
+    /// Check every slot of the store against the signature ledger, the audit log and the
+    /// rollback anchor. A missing anchor does not make `ok` false: look at `rollback`.
     #[napi]
     pub fn verify_all(&mut self) -> Result<StoreCheck> {
         let report = self.shard.verify_all().map_err(reason)?;
@@ -1006,6 +1145,12 @@ impl MnemeStore {
                 .collect(),
             store_error: report.store_error,
             legacy: report.legacy,
+            audit: report.audit.map(|a| AuditCheck {
+                entries: a.entries as f64,
+                checkpointed: a.checkpointed as f64,
+                failures: a.failures,
+            }),
+            rollback: RollbackCheck::from(&report.rollback),
         })
     }
 

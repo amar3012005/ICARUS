@@ -212,6 +212,17 @@ jobs:
         working-directory: crate/mneme-node
         run: npm run test:engine
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # A second implementation checks stores the engine just wrote, and NIST's own vectors.
+      - name: Standalone verifier
+        shell: bash
+        env:
+          ICARUS_REQUIRE_ENGINE: '1'
+        run: python -I verifier/test_icarus_verify.py
+
       # The deterministic harness is deliberately separate from the optional remote sync and
       # from memory-chat providers. Run the real native conformance corpus with every network
       # operation denied so a future dependency cannot quietly make local lifecycle/context work

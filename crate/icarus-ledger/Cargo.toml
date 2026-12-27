@@ -18,8 +18,9 @@ mseg-format = { path = "../mseg-format" }
 icarus-crypto = { path = "../icarus-crypto" }
 sha2 = "=0.11.3"
 getrandom = { version = "=0.4.3", features = ["sys_rng"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.157"
 
 [dev-dependencies]
 icarus-ledger = { path = ".", features = ["fault-injection"] }
 tempfile = "=3.13.0"
-serde_json = "=1.0.157"

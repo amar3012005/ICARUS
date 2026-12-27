@@ -6,12 +6,17 @@ use std::sync::{Arc, Mutex};
 use icarus_crypto::sig::Algorithm;
 use icarus_crypto::vault::{self, Credentials, Signed, Vault};
 
+use crate::anchor::AnchorPlace;
 use crate::error::{Error, Result};
 
 pub trait RecordSigner {
     /// The key the next signature of `tenant` is made with. It is part of what is signed.
     fn signing_key(&mut self, tenant: &str) -> Result<(String, Algorithm)>;
     fn sign(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed>;
+    /// Sign an audit entry of `tenant`.
+    fn sign_audit(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed>;
+    /// Sign an audit checkpoint with the vault's checkpoint key.
+    fn sign_checkpoint(&mut self, msg: &[u8]) -> Result<Signed>;
 }
 
 impl RecordSigner for Vault {
@@ -20,6 +25,12 @@ impl RecordSigner for Vault {
     }
     fn sign(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {
         Ok(self.sign_record(tenant, msg)?)
+    }
+    fn sign_audit(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {
+        Ok(Vault::sign_audit(self, tenant, msg)?)
+    }
+    fn sign_checkpoint(&mut self, msg: &[u8]) -> Result<Signed> {
+        Ok(Vault::sign_checkpoint(self, msg)?)
     }
 }
 
@@ -36,22 +47,37 @@ impl RecordSigner for Arc<Mutex<Vault>> {
             .map_err(|_| Error::Io("the vault is unusable".into()))?;
         RecordSigner::sign(&mut *vault, tenant, msg)
     }
+    fn sign_audit(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {
+        let mut vault = self
+            .lock()
+            .map_err(|_| Error::Io("the vault is unusable".into()))?;
+        RecordSigner::sign_audit(&mut *vault, tenant, msg)
+    }
+    fn sign_checkpoint(&mut self, msg: &[u8]) -> Result<Signed> {
+        let mut vault = self
+            .lock()
+            .map_err(|_| Error::Io("the vault is unusable".into()))?;
+        RecordSigner::sign_checkpoint(&mut *vault, msg)
+    }
 }
 
-/// Where the vault of a store is, and the root key it must have.
+/// Where the vault of a store is, the root key it must have, and where rollback anchors are.
 #[derive(Debug, Clone)]
 pub struct KeyLocation {
     pub dir: PathBuf,
     pub pin: Option<String>,
+    pub anchors: AnchorPlace,
 }
 
 impl KeyLocation {
-    /// `$ICARUS_HOME/keys` (else `~/.icarus/keys`), pinned by `ICARUS_ROOT_FINGERPRINT`.
+    /// `$ICARUS_HOME/keys` (else `~/.icarus/keys`), pinned by `ICARUS_ROOT_FINGERPRINT`, with
+    /// anchors where [`AnchorPlace::from_env`] says.
     pub fn from_env() -> Result<Self> {
         Ok(Self {
             dir: vault::default_dir()
                 .ok_or_else(|| Error::Invalid("no home folder: set ICARUS_HOME".into()))?,
             pin: vault::pin_from_env(),
+            anchors: AnchorPlace::from_env(),
         })
     }
 }
@@ -99,5 +125,11 @@ impl RecordSigner for EnvSigner {
     }
     fn sign(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {
         self.with(|v| v.sign_record(tenant, msg))
+    }
+    fn sign_audit(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {
+        self.with(|v| v.sign_audit(tenant, msg))
+    }
+    fn sign_checkpoint(&mut self, msg: &[u8]) -> Result<Signed> {
+        self.with(|v| v.sign_checkpoint(msg))
     }
 }

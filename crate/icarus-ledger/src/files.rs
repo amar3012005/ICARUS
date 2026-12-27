@@ -1,13 +1,15 @@
-//! The two files beside a segment.
+//! The files beside a segment.
 //!
 //! * `shard.ledger`: the store's id and tenant, then one signed entry per record version.
 //! * `shard.wal`: what has been committed since the last checkpoint, with the content, so a
 //!   write interrupted anywhere can be finished.
+//! * `audit.log`: one signed, hash-chained entry per transaction, never rewritten.
+//! * `audit.checkpoints`: SLH-DSA signatures over the head of that chain.
 //!
-//! Both are sequences of frames: `len | !len | body | SHA-384(len || body)[..8]`.
+//! All are sequences of frames: `len | !len | body | SHA-384(len || body)[..8]`.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use mseg::SlotImage;
@@ -19,13 +21,20 @@ pub const LEDGER_NEW: &str = "shard.ledger.new";
 pub const WAL: &str = "shard.wal";
 pub const WAL_TMP: &str = "shard.wal.tmp";
 
+pub const AUDIT: &str = "audit.log";
+pub const AUDIT_NEW: &str = "audit.log.new";
+pub const CHECKPOINTS: &str = "audit.checkpoints";
+pub const CHECKPOINTS_NEW: &str = "audit.checkpoints.new";
+
 const LEDGER_MAGIC: &[u8; 8] = b"ICLEDGR2";
-const WAL_MAGIC: &[u8; 8] = b"ICWAL002";
+const WAL_MAGIC: &[u8; 8] = b"ICWAL003";
+pub const AUDIT_MAGIC: &[u8; 8] = b"ICAUDIT1";
+pub const CHECKPOINT_MAGIC: &[u8; 8] = b"ICACKPT1";
 const VERSION: u16 = 1;
-const CHECK: usize = 8;
+pub const CHECK: usize = 8;
 /// No frame is larger than this; a longer length is damage, not data.
-const FRAME_MAX: usize = 64 * 1024 * 1024;
-pub const WAL_HEADER_LEN: usize = 8 + 2 + 2 + 8 + 8 + CHECK;
+pub const FRAME_MAX: usize = 64 * 1024 * 1024;
+pub const WAL_HEADER_LEN: usize = 8 + 2 + 2 + 8 + 8 + 8 + CHECK;
 
 fn check(bytes: &[u8]) -> [u8; CHECK] {
     let mut out = [0; CHECK];
@@ -160,7 +169,12 @@ pub fn read_content(c: &mut Cursor<'_>) -> Option<Content> {
 }
 
 pub fn ledger_header(store: &[u8; 16], tenant: &str) -> Vec<u8> {
-    let mut out = LEDGER_MAGIC.to_vec();
+    log_header(LEDGER_MAGIC, store, tenant)
+}
+
+/// The header of a file of one store: what it is, the store's id and its tenant.
+pub fn log_header(magic: &[u8; 8], store: &[u8; 16], tenant: &str) -> Vec<u8> {
+    let mut out = magic.to_vec();
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&(tenant.len() as u16).to_le_bytes());
     out.extend_from_slice(store);
@@ -172,8 +186,13 @@ pub fn ledger_header(store: &[u8; 16], tenant: &str) -> Vec<u8> {
 
 /// `(store id, tenant, header length)`.
 pub fn read_ledger_header(bytes: &[u8]) -> Option<([u8; 16], String, usize)> {
+    read_log_header(LEDGER_MAGIC, bytes)
+}
+
+/// `(store id, tenant, header length)` of a file written with [`log_header`].
+pub fn read_log_header(magic: &[u8; 8], bytes: &[u8]) -> Option<([u8; 16], String, usize)> {
     let mut c = Cursor(bytes);
-    if c.take(8)? != LEDGER_MAGIC || c.u16()? != VERSION {
+    if c.take(8)? != magic || c.u16()? != VERSION {
         return None;
     }
     let tenant_len = c.u16()? as usize;
@@ -186,28 +205,39 @@ pub fn read_ledger_header(bytes: &[u8]) -> Option<([u8; 16], String, usize)> {
     Some((store, tenant, body + CHECK))
 }
 
-pub fn wal_header(ledger_len: u64, epoch: u64) -> Vec<u8> {
+/// How far each log had got at the last checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpointed {
+    pub ledger_len: u64,
+    pub audit_len: u64,
+    pub epoch: u64,
+}
+
+pub fn wal_header(at: Checkpointed) -> Vec<u8> {
     let mut out = WAL_MAGIC.to_vec();
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&ledger_len.to_le_bytes());
-    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(&at.ledger_len.to_le_bytes());
+    out.extend_from_slice(&at.audit_len.to_le_bytes());
+    out.extend_from_slice(&at.epoch.to_le_bytes());
     let sum = check(&out);
     out.extend_from_slice(&sum);
     out
 }
 
-/// `(ledger length, epoch)` at the last checkpoint.
-pub fn read_wal_header(bytes: &[u8]) -> Option<(u64, u64)> {
+pub fn read_wal_header(bytes: &[u8]) -> Option<Checkpointed> {
     let mut c = Cursor(bytes);
     if c.take(8)? != WAL_MAGIC || c.u16()? != VERSION {
         return None;
     }
     c.u16()?;
-    let ledger_len = c.u64()?;
-    let epoch = c.u64()?;
+    let at = Checkpointed {
+        ledger_len: c.u64()?,
+        audit_len: c.u64()?,
+        epoch: c.u64()?,
+    };
     let body = bytes.len() - c.0.len();
-    (c.take(CHECK)? == check(&bytes[..body])).then_some((ledger_len, epoch))
+    (c.take(CHECK)? == check(&bytes[..body])).then_some(at)
 }
 
 /// Readable by the owner only: the write log holds record content.
@@ -244,6 +274,15 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 pub fn replace(dir: &Path, from: &str, to: &str) -> io::Result<()> {
     std::fs::rename(dir.join(from), dir.join(to))?;
     sync_dir(dir)
+}
+
+/// The bytes from `from` to the end of the file.
+pub fn read_from(path: &Path, from: u64) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut out = Vec::new();
+    file.read_to_end(&mut out)?;
+    Ok(out)
 }
 
 pub fn read_all(path: &Path) -> io::Result<Vec<u8>> {

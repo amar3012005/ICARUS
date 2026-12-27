@@ -21,6 +21,11 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
 - New files in every tenant folder: `shard.ledger` and `shard.wal`. Back them up with the rest.
 - `icarus verify` exits with code 2 when a record does not verify.
 - Deleting a record now needs the signing keys, because the deletion is signed.
+- New files in every tenant folder also include `audit.log` and `audit.checkpoints`.
+- `icarus verify` also checks the audit log and the rollback anchor; exit code 3 means the store
+  was rolled back to an earlier state.
+- The `reason` of the MCP delete tool is accepted and no longer stored: the signed audit log takes
+  no free text.
 - The local daemon speaks protocol 5: with a passphrase vault, a write through it needs the
   passphrase from the caller. A running older daemon is replaced automatically.
 - Audit checkpoints are signed with SLH-DSA-SHA2-256s (was 128s).
@@ -35,6 +40,11 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
   with a write log that finishes or discards an interrupted write on the next open.
 - `icarus verify` without a slot id checks the whole store; `verify_slot` / `verify_all` in the
   Node and Python bindings.
+- Signed, hash-chained audit log with SLH-DSA-SHA2-256s checkpoints: `icarus audit
+  verify|log|checkpoint`.
+- Rollback anchor kept outside the store: `icarus anchor export|accept`, `icarus verify --anchor`.
+- `verifier/icarus_verify.py`: a second implementation that checks a store with Python's standard
+  library only.
 - Encrypted key vault with `icarus init`, `icarus key show|rotate|rewrap`, three key sources
   (OS key store, key file, passphrase) and a root fingerprint you can pin.
 - `icarus-crypto` crate with known-answer tests for ML-DSA-65/87 (FIPS 204), ML-KEM-768

@@ -34,6 +34,8 @@ One directory per tenant under `<dataRoot>/<org>/`. Observed file set:
 | `audit.jsonl` | Node layer | Append-only SLH-DSA-signed audit log. Present once HIVEMIND is connected. |
 | `shard.ledger` | `crate/icarus-ledger` | Since 0.2.0: store id, tenant and one signed entry (ML-DSA) per record version. |
 | `shard.wal` | `crate/icarus-ledger` | Since 0.2.0: write log. It is replayed when the store is opened; do not delete it. |
+| `audit.log` | `crate/icarus-ledger` | Since 0.2.0: one signed, chained entry per committed write. A store without it does not verify. |
+| `audit.checkpoints` | `crate/icarus-ledger` | Since 0.2.0: SLH-DSA signatures over the head of `audit.log`. |
 | `signatures.jsonl` | Node layer | 0.1.x only: per-slot ML-DSA-65 signatures over slot and text. Read, no longer written. |
 
 Notes that are part of the baseline, not incidental:
@@ -92,7 +94,8 @@ by test.
 - **No subscription reuse, ever.** ICARUS does not read or reuse a coding agent's login
   session to route model calls through a user's Free/Pro/Max quota. Provider terms prohibit
   third-party tools from doing this. It is a permanent product boundary.
-- **Signing on by default**, with keys generated transparently at `~/.icarus/keys` (0600).
+- **Signing cannot be switched off.** Keys are made once by `icarus init` and stored encrypted in
+  `~/.icarus/keys`; nothing is saved before that.
 
 ## Exit codes (established in Phase 0.3)
 
@@ -103,6 +106,8 @@ by test.
 | `--version` / `-v` / `version` (prints only the bare version) | 0 |
 | Ran and failed | 1 |
 | Unknown subcommand (wrong usage) | 2 |
+| `verify`: a record or the audit log does not verify | 2 |
+| `verify`: the store was rolled back to an earlier state | 3 |
 
 ## Known baseline defects
 

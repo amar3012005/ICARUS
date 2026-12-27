@@ -32,7 +32,9 @@ icarus init                      # choose where the protecting key comes from; p
 icarus key show                  # fingerprint and each tenant's keys
 icarus key rotate --org acme     # new signing key; earlier signatures still verify
 icarus key rewrap --key-source passphrase   # change the passphrase or key source
-icarus verify --org acme         # check every record; exit code 2 if one does not match
+icarus verify --org acme         # check records, audit log and rollback anchor
+icarus audit log --org acme      # who wrote what, when
+icarus anchor export --org acme --out acme-anchor.json   # keep it away from this machine
 ```
 
 Nothing can be saved before `icarus init`; keys are never made silently. The vault lives in
@@ -47,5 +49,9 @@ Nothing can be saved before `icarus init`; keys are never made silently. The vau
 Keep the root fingerprint somewhere else and set `ICARUS_ROOT_FINGERPRINT` to it: a vault that was
 swapped for another one is then refused. Without that pin a swapped vault is not detected.
 If the passphrase or key is lost, existing signatures still verify, but nothing new can be signed.
+
+`icarus verify` exits with 2 when something was altered and 3 when the store was rolled back. To
+check a store without trusting ICARUS itself, `verifier/icarus_verify.py` does it with Python's
+standard library only ([details](SECURITY.md#checking-a-store-without-icarus)).
 
 ## What happens on recall

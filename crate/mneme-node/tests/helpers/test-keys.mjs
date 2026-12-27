@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'mneme-cli.js');
 
+// The rollback anchor lives outside the store. Keep the tests' anchors out of the machine's own.
+process.env.ICARUS_ANCHOR_DIR ||= mkdtempSync(join(tmpdir(), 'icarus-test-anchors-'));
+
 export function initTestKeys(icarusHome) {
   if (existsSync(join(icarusHome, 'keys', 'vault.json'))) return;
   const keyFile = join(mkdtempSync(join(tmpdir(), 'icarus-test-key-')), 'vault.key');

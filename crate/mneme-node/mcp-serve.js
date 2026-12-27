@@ -44,6 +44,7 @@ const RELATIONSHIP_ENUM = z.enum(['update', 'extend', 'derive', 'contradict', 'p
 const RELATIONSHIP_ENUM_WITH_ALL = z.enum(['update', 'extend', 'derive', 'contradict', 'partof', 'mentions', 'all']);
 
 async function run() {
+  require('./cli-lib.js').setAuditSource('mcp');
   const { createToolkit, installToolkit } = require('./mcp-toolkit.js');
   const toolkit = createToolkit();
   // Collect existing schemas/handlers once; compact and legacy surfaces dispatch identically.
@@ -240,14 +241,14 @@ async function run() {
       description: 'Use ONLY when the user explicitly asks to forget something. Deletion is permanent (tombstoned in the shard) -- there is no undo.',
       inputSchema: {
         memory_id: z.string().describe('Memory id to delete'),
-        reason: z.string().optional().describe('Reason for deletion (audit-trail only, never sent anywhere)'),
+        reason: z.string().optional().describe('Accepted and not stored: the signed audit log records when and which memory, and takes no free text.'),
         org: z.string().default('default'),
       },
     },
-    async ({ memory_id, reason, org }) => {
+    async ({ memory_id, org }) => {
       try {
         const cfg = loadCfg();
-        return textResult(await memoryCall('delete_structured', { memory_id, reason, org: org || 'default' }));
+        return textResult(await memoryCall('delete_structured', { memory_id, org: org || 'default' }));
       } catch (e) { return errorResult(e); }
     },
   );

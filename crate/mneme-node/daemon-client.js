@@ -7,18 +7,18 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
-const { HOME } = require('./cli-lib.js');
+const { HOME, auditSource } = require('./cli-lib.js');
 const keys = require('./keys.js');
 
 // Keep this in lockstep with daemon.js.  It intentionally lives here too so this client can
 // reject an old daemon before issuing any request that carries repository-local memory state.
-const DAEMON_PROTOCOL = 5;
+const DAEMON_PROTOCOL = 6;
 
 /** Operations that change a store. The daemon runs them one at a time per org, and with a
  * passphrase vault only for a caller that sends the passphrase along. */
 const WRITE_OPERATIONS = new Set([
   'ingest', 'ingest_hivemind', 'save_raw', 'save_intelligent', 'save_structured', 'update_structured',
-  'delete_structured', 'delete_org', 'train_pq', 'compact',
+  'delete_structured', 'delete_org', 'train_pq', 'compact', 'audit_checkpoint', 'anchor_accept',
 ]);
 
 const TOKEN_FILE = 'daemon.token';
@@ -249,7 +249,7 @@ async function callMemory(operation, args, cfg, restarted = false) {
   try {
     const { port, token } = await ensureDaemon();
     const auth = WRITE_OPERATIONS.has(operation) ? process.env.ICARUS_PASSPHRASE || undefined : undefined;
-    const result = await request(port, 'POST', '/rpc', { operation, args, cfg, auth }, token, RPC_TIMEOUT);
+    const result = await request(port, 'POST', '/rpc', { operation, args, cfg, auth, source: auditSource() }, token, RPC_TIMEOUT);
     return result.value;
   } catch (error) {
     // The daemon got the write and did not answer. Doing it again here could write it twice.
@@ -289,7 +289,15 @@ async function stopDaemon() {
   }
 }
 
+/** A check reads what is on disk now. A process that has had a store open since earlier holds the
+ * files it opened then, even if they were since replaced, so stop the daemon and open them here. */
+async function callOnDisk(operation, args, cfg) {
+  await stopDaemon();
+  const { executeMemoryOperation } = require('./daemon.js');
+  return executeMemoryOperation(operation, args, cfg);
+}
+
 module.exports = {
-  callMemory, ensureDaemon, stopDaemon, defaultPort, daemonToken, daemonCommand,
+  callOnDisk, callMemory, ensureDaemon, stopDaemon, defaultPort, daemonToken, daemonCommand,
   isCompiledIcarusBinary, compatibleHealth, DAEMON_PROTOCOL, WRITE_OPERATIONS, daemonProof, TOKEN_FILE, PORT_FILE, PID_FILE, DAEMON_ENTRY,
 };

@@ -11,6 +11,8 @@ pub enum Error {
     NeedsMigration,
     /// The ledger or the write log does not agree with itself or with the store.
     StoreTampered(String),
+    /// The store is older than, or not the one, its rollback anchor saw.
+    RolledBack(String),
     /// A record is not what was signed.
     RecordTampered(String),
     /// A value that is not accepted.
@@ -27,6 +29,7 @@ impl Error {
         match self {
             Self::NeedsMigration => "ICARUS_STORE_NEEDS_MIGRATION",
             Self::StoreTampered(_) => "ICARUS_STORE_TAMPERED",
+            Self::RolledBack(_) => "ICARUS_STORE_ROLLED_BACK",
             Self::RecordTampered(_) => "ICARUS_RECORD_TAMPERED",
             Self::Invalid(_) => "ICARUS_RECORD_INVALID",
             Self::Io(_) => "ICARUS_STORE_IO",
@@ -48,9 +51,11 @@ impl fmt::Display for Error {
                  It can be read; it must be migrated before it can be written",
                 self.code()
             ),
-            Self::StoreTampered(m) | Self::RecordTampered(m) | Self::Invalid(m) | Self::Io(m) => {
-                write!(f, "{}: {m}", self.code())
-            }
+            Self::StoreTampered(m)
+            | Self::RolledBack(m)
+            | Self::RecordTampered(m)
+            | Self::Invalid(m)
+            | Self::Io(m) => write!(f, "{}: {m}", self.code()),
         }
     }
 }

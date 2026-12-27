@@ -61,6 +61,21 @@ pub fn keychain_supported() -> bool {
     cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
+/// Keep a small value that is no secret in the OS key store (macOS and Windows), under a name
+/// of its own: the store's rollback anchor.
+pub fn note_set(account: &str, value: &[u8]) -> Result<()> {
+    keychain_set(account, value).map(|_| ())
+}
+
+/// The value [`note_set`] kept, or an error when there is none or the key store does not answer.
+pub fn note_get(account: &str) -> Result<Vec<u8>> {
+    keychain_get("icarus", account).map(|v| v.to_vec())
+}
+
+pub fn note_delete(account: &str) -> Result<()> {
+    keychain_delete(account)
+}
+
 fn argon(passphrase: &str, m_kib: u32, t: u32, p: u32, salt: &[u8]) -> Result<Key> {
     let weak = m_kib < ARGON_M_KIB || t < ARGON_T || p < 1 || salt.len() < 16;
     let excessive = m_kib > ARGON_MAX_M_KIB || t > ARGON_MAX_T || p > ARGON_MAX_P;
@@ -261,6 +276,18 @@ fn keychain_get(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
         .and_then(|e| e.get_secret())
         .map(Zeroizing::new)
         .map_err(|e| Error::Locked(format!("the OS key store did not give the vault key: {e}")))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn keychain_delete(account: &str) -> Result<()> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, account)
+        .and_then(|e| e.delete_credential())
+        .map_err(|e| Error::Unsupported(format!("the OS key store did not delete: {e}")))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn keychain_delete(_account: &str) -> Result<()> {
+    Err(no_keychain())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]

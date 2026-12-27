@@ -2,7 +2,8 @@
 // Node's test runner does not expand `*.test.mjs` itself, while PowerShell deliberately leaves
 // an unmatched glob literal untouched. Resolve the public native-engine corpus in Node so the
 // exact same files run on POSIX shells and Windows runners.
-import { readdirSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -24,7 +25,11 @@ if (tests.length === 0) {
   console.error(`no native engine tests found in ${testDir}`);
   process.exitCode = 1;
 } else {
-  const child = spawn(process.execPath, ['--test', ...tests], { stdio: 'inherit' });
+  // The rollback anchor lives outside each store: keep the tests' anchors in a folder of their own.
+  const anchors = mkdtempSync(join(tmpdir(), 'icarus-test-anchors-'));
+  process.on('exit', () => rmSync(anchors, { recursive: true, force: true }));
+  const env = { ...process.env, ICARUS_ANCHOR_DIR: anchors };
+  const child = spawn(process.execPath, ['--test', ...tests], { env, stdio: 'inherit' });
   child.on('error', (error) => {
     console.error(`could not start Node's test runner: ${error.message}`);
     process.exitCode = 1;

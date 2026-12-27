@@ -5,13 +5,20 @@
 //! segment. The fsync of the log is the commit point: before it, nothing happened; after it,
 //! opening the store finishes the write. There is no switch that turns signing off.
 //!
+//! Each write is also one signed entry in a hash-chained audit log, which is the store's
+//! manifest: nothing can be removed, altered or put back to an older version without the chain,
+//! the ledger or the rollback anchor kept outside the store showing it.
+//!
 //! Reading goes through `Deref` to the segment, which gives `&Segment` only: the engine's write
 //! methods all need `&mut` and cannot be reached from outside this crate.
 #![forbid(unsafe_code)]
 
+pub mod anchor;
+pub mod audit;
 mod error;
 mod fault;
 mod files;
+mod manifest;
 mod message;
 mod signer;
 
@@ -27,11 +34,16 @@ use icarus_crypto::vault::{self, Loaded};
 use mseg::{Filter, Hit, MemoryInput, Segment, Shard, SlotImage, MAX_LAYER, MAX_TEXT_BYTES};
 use mseg_format::{EDGE_NONE, EDGE_UPDATES, SENTINEL_U32};
 
+pub use anchor::{Anchor, AnchorPlace, AnchorStatus};
 pub use error::{Error, Result};
+pub use manifest::{forget_anchor, AuditReport};
 pub use message::{edges_hash, text_hash, vector_hash, Record, TAG};
 pub use signer::{EnvSigner, KeyLocation, RecordSigner};
 
-use files::{Cursor, Next};
+use audit::Op;
+use files::{Checkpointed, Cursor, Next};
+use manifest::Replay;
+use message::Hash;
 
 /// A checkpoint follows this many commits...
 const CHECKPOINT_COMMITS: u32 = 64;
@@ -54,6 +66,9 @@ enum State {
     Legacy,
     /// The ledger or the log cannot be trusted. Reads work; writes do not.
     Damaged(String),
+    /// The store's files are gone although an anchor saw them: nothing is created in their
+    /// place until someone accepts that.
+    Absent,
 }
 
 /// One record version on its way into the store.
@@ -88,6 +103,10 @@ pub struct Report {
     pub failures: Vec<(u32, String)>,
     pub store_error: Option<String>,
     pub legacy: bool,
+    /// `None` for a store that has no audit log.
+    pub audit: Option<AuditReport>,
+    /// Whether the store is at least what its anchor saw.
+    pub rollback: AnchorStatus,
 }
 
 impl Report {
@@ -96,6 +115,8 @@ impl Report {
             && self.store_error.is_none()
             && self.unsigned.is_empty()
             && self.failures.is_empty()
+            && self.audit.as_ref().is_none_or(|a| a.failures.is_empty())
+            && !matches!(self.rollback, AnchorStatus::RolledBack(_))
     }
 }
 
@@ -114,6 +135,21 @@ pub struct SignedShard {
     wal: Option<File>,
     wal_len: u64,
     commits: u32,
+    audit: Option<File>,
+    audit_len: u64,
+    /// The hash of the last audit entry.
+    head: Hash,
+    /// The head as it was after the write the anchor saw last.
+    head_then: Option<Hash>,
+    /// The last audit entry, while its signature could not be checked.
+    unchecked_head: Option<(audit::AuditEntry, Vec<u8>)>,
+    /// The last write an SLH-DSA checkpoint covers.
+    checkpointed: u64,
+    /// Who asks for the writes of this handle, as the audit log records it.
+    source: &'static str,
+    anchor: anchor::Slot,
+    anchored: std::result::Result<Option<Anchor>, String>,
+    rollback: AnchorStatus,
     /// Set when a failed write left memory and disk apart; only reopening helps.
     broken: bool,
 }
@@ -155,11 +191,20 @@ struct Logged {
     image: SlotImage,
 }
 
+/// A transaction of the write log: its audit entry and the record versions it wrote.
+struct LoggedTx {
+    entry: Vec<u8>,
+    entry_signature: Vec<u8>,
+    changes: Vec<Logged>,
+}
+
 impl SignedShard {
     /// Open the store of `tenant` under `data_root`, finishing any write that was interrupted
     /// after it was committed. Needs no passphrase: verifying uses public keys only.
     pub fn open(data_root: &Path, tenant: &str, dim: usize, keys: KeyLocation) -> Result<Self> {
         let shard = Shard::open(data_root, tenant, dim)?;
+        let anchor = anchor::Slot::of(&keys.anchors, data_root, tenant);
+        let anchored = anchor.read().map_err(|e| e.to_string());
         let mut this = Self {
             shard,
             keys,
@@ -174,6 +219,16 @@ impl SignedShard {
             wal: None,
             wal_len: 0,
             commits: 0,
+            audit: None,
+            audit_len: 0,
+            head: [0; 48],
+            head_then: None,
+            unchecked_head: None,
+            checkpointed: 0,
+            source: "api",
+            anchor,
+            anchored,
+            rollback: AnchorStatus::default(),
             broken: false,
         };
         match this.load() {
@@ -185,10 +240,21 @@ impl SignedShard {
                 this.state = State::Damaged(reason);
                 this.ledger = None;
                 this.wal = None;
+                this.audit = None;
             }
             Err(e) => return Err(e),
         }
+        this.judge_anchor();
         Ok(this)
+    }
+
+    /// Name who asks for the writes that follow: one of [`audit::SOURCES`].
+    pub fn set_source(&mut self, source: &str) -> Result<()> {
+        self.source = audit::SOURCES
+            .into_iter()
+            .find(|&s| s == source)
+            .ok_or_else(|| Error::Invalid(format!("unknown source of a write: {source}")))?;
+        Ok(())
     }
 
     pub fn tenant(&self) -> &str {
@@ -206,8 +272,22 @@ impl SignedShard {
     fn load(&mut self) -> Result<()> {
         let has_ledger = self.path(files::LEDGER).exists();
         let has_wal = self.path(files::WAL).exists();
+        let has_audit = self.path(files::AUDIT).exists();
         match (has_ledger, has_wal) {
-            (false, false) if self.slot_count() == 0 => return self.create(),
+            // Nothing signed here: a new store, one whose creation was interrupted, or one of
+            // an earlier ICARUS.
+            (false, false) if self.slot_count() == 0 => {
+                if matches!(self.anchored, Ok(Some(_))) {
+                    self.state = State::Absent;
+                    return Ok(());
+                }
+                return self.create();
+            }
+            (false, false) if has_audit => {
+                return Err(tampered(
+                    "the signature ledger and the write log are missing",
+                ))
+            }
             (false, false) => {
                 self.state = State::Legacy;
                 return Ok(());
@@ -223,47 +303,87 @@ impl SignedShard {
             return Err(tampered("this signature ledger belongs to another tenant"));
         }
         self.store = store;
+        let audit_header = self.audit_header()?;
+        let audit_end = std::fs::metadata(self.path(files::AUDIT))?.len();
 
         if !has_wal {
-            if ledger.len() != header_len {
+            if ledger.len() != header_len || audit_end != audit_header {
                 return Err(tampered("the write log is missing"));
             }
             // Creation stopped between the two files.
             self.ledger_len = header_len as u64;
+            self.audit_len = audit_header;
+            self.head = audit::genesis(&self.store, self.tenant());
             self.new_wal()?;
             self.ledger = Some(files::open_append(&self.path(files::LEDGER))?);
+            self.audit = Some(files::open_append(&self.path(files::AUDIT))?);
             return Ok(());
         }
 
         let mut wal = files::read_all(&self.path(files::WAL))?;
-        let (mut checkpoint_len, mut checkpoint_epoch) =
+        let mut at =
             files::read_wal_header(&wal).ok_or_else(|| tampered("the write log was altered"))?;
 
         // A compaction that stopped between replacing the ledger and replacing the log.
-        if wal.len() == files::WAL_HEADER_LEN && checkpoint_len != ledger.len() as u64 {
+        if wal.len() == files::WAL_HEADER_LEN && at.ledger_len != ledger.len() as u64 {
             if let Ok(next) = files::read_all(&self.path(files::WAL_TMP)) {
-                if let Some((len, epoch)) = files::read_wal_header(&next) {
-                    if len == ledger.len() as u64 && epoch == checkpoint_epoch {
+                if let Some(to) = files::read_wal_header(&next) {
+                    let expected = Checkpointed {
+                        ledger_len: ledger.len() as u64,
+                        ..at
+                    };
+                    if to == expected {
                         files::replace(self.dir(), files::WAL_TMP, files::WAL)?;
-                        (checkpoint_len, checkpoint_epoch) = (len, epoch);
-                        wal = next;
+                        (at, wal) = (to, next);
                     }
                 }
             }
         }
 
-        let logged = read_log(&wal[files::WAL_HEADER_LEN..], checkpoint_epoch)?;
-        let trusted = usize::try_from(checkpoint_len)
+        let logged = read_log(&wal[files::WAL_HEADER_LEN..], at.epoch)?;
+        let trusted = usize::try_from(at.ledger_len)
             .ok()
             .filter(|&n| n >= header_len && n <= ledger.len())
             .ok_or_else(|| tampered("the signature ledger is shorter than its checkpoint"))?;
         self.read_entries(&ledger, header_len, trusted)?;
-        if self.epoch != checkpoint_epoch {
+        if self.epoch > at.epoch {
+            return Err(tampered("the write log is older than the signature ledger"));
+        }
+        self.epoch = at.epoch;
+        self.ledger_len = at.ledger_len;
+
+        if at.audit_len < audit_header || at.audit_len > audit_end {
+            return Err(tampered("the audit log is shorter than its checkpoint"));
+        }
+        self.audit_len = at.audit_len;
+        let (checkpoints, _) = self.stored_checkpoints()?;
+        let anchored_epoch = match &self.anchored {
+            Ok(Some(anchored)) => Some(anchored.epoch),
+            _ => None,
+        };
+        let mut replay = Replay::new(
+            self.store,
+            self.tenant(),
+            checkpoints
+                .iter()
+                .map(|c| c.checkpoint.seq)
+                .chain(anchored_epoch),
+        );
+        audit::walk(
+            &self.path(files::AUDIT),
+            audit_header,
+            at.audit_len,
+            |entry, signature| {
+                let entry = replay.push(entry)?;
+                replay.last = Some((entry, signature.to_vec()));
+                Ok(())
+            },
+        )?;
+        if replay.seq != at.epoch {
             return Err(tampered(
-                "the signature ledger does not reach the epoch of its checkpoint",
+                "the audit log does not reach the last checkpoint: it was cut",
             ));
         }
-        self.ledger_len = checkpoint_len;
 
         if logged.is_empty() {
             if ledger.len() != trusted {
@@ -271,14 +391,21 @@ impl SignedShard {
                     "the write log does not account for the end of the signature ledger",
                 ));
             }
+            if audit_end != at.audit_len {
+                return Err(tampered(
+                    "the write log does not account for the end of the audit log",
+                ));
+            }
+            self.close_replay(replay, &checkpoints)?;
             self.ledger = Some(files::open_append(&self.path(files::LEDGER))?);
             self.wal = Some(files::open_append(&self.path(files::WAL))?);
+            self.audit = Some(files::open_append(&self.path(files::AUDIT))?);
             self.wal_len = wal.len() as u64;
             return Ok(());
         }
 
-        // Entries already copied to the ledger must be ones this log knows about.
-        let last_epoch = checkpoint_epoch + logged.len() as u64;
+        // Entries already copied to the ledger and the audit log must be ones this log knows.
+        let last_epoch = at.epoch + logged.len() as u64;
         let mut tail = &ledger[trusted..];
         while let Next::Frame(body, used) = files::next(tail) {
             let record = Cursor(body)
@@ -290,21 +417,47 @@ impl SignedShard {
             }
             tail = &tail[used..];
         }
-        self.recover(logged)
+        let audit_bytes = files::read_from(&self.path(files::AUDIT), at.audit_len)?;
+        let mut tail = &audit_bytes[..];
+        while let Next::Frame(body, used) = files::next(tail) {
+            let entry = Cursor(body)
+                .bytes()
+                .and_then(audit::AuditEntry::decode)
+                .ok_or_else(|| tampered("the audit log was altered"))?;
+            if entry.seq > last_epoch {
+                return Err(tampered("the write log is older than the audit log"));
+            }
+            tail = &tail[used..];
+        }
+        self.recover(logged, replay, &checkpoints)
     }
 
-    /// Finish the writes of the log: verify them, apply them, and copy them to the ledger.
-    fn recover(&mut self, logged: Vec<Vec<Logged>>) -> Result<()> {
-        for change in logged.iter().flatten() {
-            if change.record.tenant != self.tenant() || change.record.store != self.store {
-                return Err(tampered("the write log belongs to another store"));
+    /// Finish the writes of the log: verify them, apply them, and copy them to the ledger and
+    /// the audit log.
+    fn recover(
+        &mut self,
+        logged: Vec<LoggedTx>,
+        mut replay: Replay,
+        checkpoints: &[audit::SignedCheckpoint],
+    ) -> Result<()> {
+        let unverified = || tampered("the write log holds an entry that does not verify");
+        for tx in &logged {
+            for change in &tx.changes {
+                if change.record.tenant != self.tenant() || change.record.store != self.store {
+                    return Err(tampered("the write log belongs to another store"));
+                }
+                if change.record.mismatch(&change.image).is_some()
+                    || !self.signature_is_valid(&change.record, &change.signature)?
+                {
+                    return Err(unverified());
+                }
             }
-            if change.record.mismatch(&change.image).is_some()
-                || !self.signature_is_valid(&change.record, &change.signature)?
+            let entry = replay.push(&tx.entry)?;
+            let wrote = tx.changes.iter().map(|c| manifest::touched(&c.record));
+            if !entry.changes.iter().cloned().eq(wrote)
+                || !self.audit_signature_is_valid(&entry, &tx.entry, &tx.entry_signature)?
             {
-                return Err(tampered(
-                    "the write log holds an entry that does not verify",
-                ));
+                return Err(unverified());
             }
         }
         // The saved search index does not know what is about to be applied: build it again.
@@ -312,39 +465,62 @@ impl SignedShard {
         let ledger = files::open_append(&self.path(files::LEDGER))?;
         ledger.set_len(self.ledger_len)?;
         self.ledger = Some(ledger);
+        let log = files::open_append(&self.path(files::AUDIT))?;
+        log.set_len(self.audit_len)?;
+        self.audit = Some(log);
         let segment = self.shard.segment();
-        for change in logged.iter().flatten() {
+        for change in logged.iter().flat_map(|tx| &tx.changes) {
             segment.apply(change.record.slot, &change.image)?;
         }
         segment.rebuild_free_list()?;
         for tx in logged {
             self.epoch += 1;
-            for change in tx {
+            for change in tx.changes {
                 self.append_entry(change.record, &change.signature)?;
             }
+            self.append_audit(&tx.entry, &tx.entry_signature)?;
         }
         self.commits = 1;
         self.wal = Some(files::open_append(&self.path(files::WAL))?);
         self.wal_len = self.path(files::WAL).metadata()?.len();
+        self.close_replay(replay, checkpoints)?;
         self.checkpoint()
     }
 
     fn create(&mut self) -> Result<()> {
         self.store = random_id()?;
+        self.epoch = 0;
         let header = files::ledger_header(&self.store, self.tenant());
         files::write_new(&self.path(files::LEDGER_NEW), &header)?;
         // The segment first, so that a ledger never describes a segment that is not on disk.
         self.shard.segment().flush()?;
+        // The audit log next: a ledger is never there without one.
+        let audit_header = files::log_header(files::AUDIT_MAGIC, &self.store, self.tenant());
+        files::write_new(&self.path(files::AUDIT_NEW), &audit_header)?;
+        files::replace(self.dir(), files::AUDIT_NEW, files::AUDIT)?;
+        remove_if_there(&self.path(files::CHECKPOINTS))?;
         files::replace(self.dir(), files::LEDGER_NEW, files::LEDGER)?;
         self.ledger_len = header.len() as u64;
+        self.audit_len = audit_header.len() as u64;
+        self.head = audit::genesis(&self.store, self.tenant());
         self.new_wal()?;
         self.ledger = Some(files::open_append(&self.path(files::LEDGER))?);
+        self.audit = Some(files::open_append(&self.path(files::AUDIT))?);
         Ok(())
+    }
+
+    /// How far the ledger and the audit log have got, for the header of the write log.
+    fn position_on_disk(&self, ledger_len: u64) -> Checkpointed {
+        Checkpointed {
+            ledger_len,
+            audit_len: self.audit_len,
+            epoch: self.epoch,
+        }
     }
 
     /// Replace the write log with an empty one that starts at the current ledger.
     fn new_wal(&mut self) -> Result<()> {
-        let header = files::wal_header(self.ledger_len, self.epoch);
+        let header = files::wal_header(self.position_on_disk(self.ledger_len));
         files::write_new(&self.path(files::WAL_TMP), &header)?;
         fault::point("checkpoint-wal-tmp");
         // Closed before the rename: Windows will not replace an open file.
@@ -469,15 +645,30 @@ impl SignedShard {
                 "an earlier write failed part way; open the store again".into(),
             ));
         }
+        if let AnchorStatus::RolledBack(why) = &self.rollback {
+            return Err(Error::RolledBack(format!(
+                "{why}; nothing was written. If this copy was put back on purpose, run: \
+                 icarus anchor accept"
+            )));
+        }
         match &self.state {
             State::Ready => Ok(()),
             State::Legacy => Err(Error::NeedsMigration),
             State::Damaged(reason) => Err(tampered(format!("{reason}; nothing was written"))),
+            State::Absent => Err(Error::RolledBack(
+                "the store is gone; nothing was written".into(),
+            )),
         }
     }
 
     /// Sign the changes, log them durably, then apply them: all of them or none.
-    fn commit(&mut self, signer: &mut dyn RecordSigner, changes: Vec<Change>) -> Result<()> {
+    fn commit(
+        &mut self,
+        signer: &mut dyn RecordSigner,
+        op: Op,
+        changes: Vec<Change>,
+    ) -> Result<()> {
+        self.check_head()?;
         let epoch = self.epoch + 1;
         let tenant = self.tenant().to_string();
         let mut signed = Vec::with_capacity(changes.len());
@@ -522,7 +713,12 @@ impl SignedShard {
             signed.push((record, signature.signature));
         }
 
+        let wrote = signed.iter().map(|(r, _)| manifest::touched(r)).collect();
+        let (entry, entry_signature) = self.seal(signer, op, epoch, wrote)?;
+
         let mut body = epoch.to_le_bytes().to_vec();
+        files::push_bytes(&mut body, &entry);
+        files::push_bytes(&mut body, &entry_signature);
         body.extend_from_slice(&(changes.len() as u16).to_le_bytes());
         for ((record, signature), change) in signed.iter().zip(&changes) {
             files::push_bytes(&mut body, &record.encode());
@@ -550,11 +746,15 @@ impl SignedShard {
             self.append_entry(record, &signature)?;
         }
         fault::point("after-ledger");
+        self.append_audit(&entry, &entry_signature)?;
+        fault::point("after-audit");
         self.broken = false;
         self.commits += 1;
+        self.write_anchor(false);
         if self.commits >= CHECKPOINT_COMMITS || self.wal_len >= CHECKPOINT_BYTES {
             self.checkpoint()?;
         }
+        self.attest_if_due(signer);
         Ok(())
     }
 
@@ -596,8 +796,14 @@ impl SignedShard {
         if let Some(ledger) = &self.ledger {
             ledger.sync_data()?;
         }
+        if let Some(log) = &self.audit {
+            log.sync_data()?;
+        }
         fault::point("checkpoint-ledger-synced");
         self.new_wal()?;
+        if matches!(self.rollback, AnchorStatus::Matches { .. }) {
+            self.write_anchor(true);
+        }
         // Old versions pile up with every rewrite; keep the file in proportion to the store.
         if self.ledger_entries > 2 * self.entries.len() + 1024 {
             self.compact_ledger()?;
@@ -623,7 +829,7 @@ impl SignedShard {
         files::write_new(&self.path(files::LEDGER_NEW), &out)?;
         files::write_new(
             &self.path(files::WAL_TMP),
-            &files::wal_header(out.len() as u64, self.epoch),
+            &files::wal_header(self.position_on_disk(out.len() as u64)),
         )?;
         self.ledger = None;
         self.wal = None;
@@ -701,7 +907,7 @@ impl SignedShard {
             generation: 1,
             image,
         };
-        self.commit(signer, vec![change])?;
+        self.commit(signer, Op::Insert, vec![change])?;
         Ok(slot)
     }
 
@@ -746,7 +952,7 @@ impl SignedShard {
         check_text(text.as_bytes())?;
         let mut change = self.current(slot)?;
         change.image.text = text.as_bytes().to_vec();
-        self.commit(signer, vec![change])
+        self.commit(signer, Op::Rewrite, vec![change])
     }
 
     pub fn add_edge(
@@ -766,7 +972,7 @@ impl SignedShard {
             return Err(Error::Invalid("this record has too many links".into()));
         }
         change.image.edges.push((target, kind, weight));
-        self.commit(signer, vec![change])
+        self.commit(signer, Op::Link, vec![change])
     }
 
     /// A new version of the record in `old`: a new slot that links to it, and the old slot
@@ -789,7 +995,7 @@ impl SignedShard {
             generation: 1,
             image,
         };
-        self.commit(signer, vec![next, previous])?;
+        self.commit(signer, Op::Update, vec![next, previous])?;
         Ok(slot)
     }
 
@@ -809,6 +1015,7 @@ impl SignedShard {
         };
         self.commit(
             signer,
+            Op::Delete,
             vec![Change {
                 slot,
                 id,
@@ -943,8 +1150,14 @@ impl SignedShard {
     pub fn verify_all(&mut self) -> Result<Report> {
         let mut report = Report {
             legacy: self.state == State::Legacy,
+            rollback: self.rollback.clone(),
             ..Report::default()
         };
+        if matches!(self.state, State::Ready | State::Damaged(_))
+            && self.path(files::LEDGER).exists()
+        {
+            report.audit = Some(self.verify_audit_log());
+        }
         if let State::Damaged(reason) = &self.state {
             report.store_error = Some(reason.clone());
         }
@@ -1004,7 +1217,7 @@ fn remove_if_there(path: &Path) -> Result<()> {
 }
 
 /// The committed transactions of a write log. A last one that was not finished never happened.
-fn read_log(mut bytes: &[u8], checkpoint_epoch: u64) -> Result<Vec<Vec<Logged>>> {
+fn read_log(mut bytes: &[u8], checkpoint_epoch: u64) -> Result<Vec<LoggedTx>> {
     let altered = || tampered("the write log was altered");
     let mut out = Vec::new();
     loop {
@@ -1018,7 +1231,9 @@ fn read_log(mut bytes: &[u8], checkpoint_epoch: u64) -> Result<Vec<Vec<Logged>>>
         if epoch != checkpoint_epoch + out.len() as u64 + 1 {
             return Err(tampered("the write log is out of order"));
         }
-        let mut tx = Vec::new();
+        let entry = c.bytes().ok_or_else(altered)?.to_vec();
+        let entry_signature = c.bytes().ok_or_else(altered)?.to_vec();
+        let mut changes = Vec::new();
         for _ in 0..c.u16().ok_or_else(altered)? {
             let record = c.bytes().and_then(Record::decode).ok_or_else(altered)?;
             let signature = c.bytes().ok_or_else(altered)?.to_vec();
@@ -1037,7 +1252,7 @@ fn read_log(mut bytes: &[u8], checkpoint_epoch: u64) -> Result<Vec<Vec<Logged>>>
                 vector,
                 edges,
             };
-            tx.push(Logged {
+            changes.push(Logged {
                 record,
                 signature,
                 image,
@@ -1046,7 +1261,11 @@ fn read_log(mut bytes: &[u8], checkpoint_epoch: u64) -> Result<Vec<Vec<Logged>>>
         if !c.is_empty() {
             return Err(altered());
         }
-        out.push(tx);
+        out.push(LoggedTx {
+            entry,
+            entry_signature,
+            changes,
+        });
         bytes = &bytes[used..];
     }
 }

@@ -25,9 +25,10 @@ use zeroize::Zeroizing;
 pub use error::{Error, Result};
 use format::{fields, Legacy, Secrets, Transition};
 pub use format::{Bundle, PublicKey, Source, Tenant, VaultFile, FORMAT};
-use format::{CTX_BUNDLE, CTX_CHECKPOINT, CTX_RECORD, CTX_TRANSITION};
+use format::{CTX_AUDIT, CTX_BUNDLE, CTX_CHECKPOINT, CTX_RECORD, CTX_TRANSITION};
 pub use source::{
-    keychain_supported, Credentials, NewSource, ARGON_M_KIB, ARGON_P, ARGON_T, MIN_PASSPHRASE_CHARS,
+    keychain_supported, note_delete, note_get, note_set, Credentials, NewSource, ARGON_M_KIB,
+    ARGON_P, ARGON_T, MIN_PASSPHRASE_CHARS,
 };
 use wrap::{wrap, Key, Label};
 
@@ -200,6 +201,16 @@ impl Loaded {
             .get(tenant)
             .and_then(|t| t.signing_keys.iter().find(|k| k.key_id == id))
             .is_some_and(|k| Self::check(k, msg, CTX_RECORD, signature))
+    }
+
+    /// Verify the signature of an audit entry of `tenant`, made with its record key under a
+    /// context of its own, so that neither signature can stand in for the other.
+    pub fn verify_audit(&self, tenant: &str, id: &str, msg: &[u8], signature: &[u8]) -> bool {
+        self.bundle
+            .tenants
+            .get(tenant)
+            .and_then(|t| t.signing_keys.iter().find(|k| k.key_id == id))
+            .is_some_and(|k| Self::check(k, msg, CTX_AUDIT, signature))
     }
 
     pub fn verify_checkpoint(&self, id: &str, msg: &[u8], signature: &[u8]) -> bool {
@@ -699,6 +710,14 @@ impl Vault {
     }
 
     pub fn sign_record(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {
+        self.sign_as_tenant(tenant, msg, CTX_RECORD)
+    }
+
+    pub fn sign_audit(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed> {
+        self.sign_as_tenant(tenant, msg, CTX_AUDIT)
+    }
+
+    fn sign_as_tenant(&mut self, tenant: &str, msg: &[u8], context: &[u8]) -> Result<Signed> {
         self.ensure_tenant(tenant)?;
         let key = self
             .cache
@@ -711,7 +730,7 @@ impl Vault {
         Ok(Signed {
             key_id: key.key_id.clone(),
             alg: key.alg,
-            signature: sig::sign(key.alg, &secret, msg, CTX_RECORD)?,
+            signature: sig::sign(key.alg, &secret, msg, context)?,
         })
     }
 

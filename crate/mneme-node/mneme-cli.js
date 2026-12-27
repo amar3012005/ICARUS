@@ -19,14 +19,14 @@ function getMnemeStore() { return require('./index.js').MnemeStore; }
 const {
   HOME, CFG_PATH, loadCfg, saveCfg, statusReport, ingestDir, recallQuery, embeddingsConfigured,
   llmConfigured, skillSave, skillList, parseClaudeTranscript,
-  checkpointAudit, verifyAuditChain,
+  setAuditSource,
   hivemindConfigured, hivemindIngestDir, formatHivemindProgress, attemptHivemindOAuth,
   DEFAULT_HIVEMIND_AUTH_URL, DEFAULT_HIVEMIND_API_URL,
   ICARUS_VERSION, checkForUpdate, performSelfUpdate, noIngestableFilesReason, HIVEMIND_INGESTABLE_EXTS, pickFolderNative,
   hivemindSaveMemory, saveLocalMemory, saveIntelligentMemory, saveStructuredMemory,
 } = require('./cli-lib.js');
 const keys = require('./keys.js');
-const { callMemory } = require('./daemon-client.js');
+const { callMemory, callOnDisk } = require('./daemon-client.js');
 const telemetry = require('./telemetry.js');
 const { c, glyphs, heading, ok, err, bullet, rule, spinnerFrame, colorizeHelp } = require('./theme.js');
 
@@ -858,7 +858,7 @@ async function cmdStatus(_flags, cfg) {
   console.log(`${c.dim(glyphs.accentBar)} HIVEMIND   ${s.hivemindConnected ? c.success('connected') : c.dim('not connected')}`);
   const ignored = cfg.signing?.disabled ? c.dim(' (signing.disabled in config is ignored since 0.2.0)') : '';
   console.log(`${c.dim(glyphs.accentBar)} Signing    ${keys.exists() ? c.success('ML-DSA (FIPS 204), every write is signed') + ignored : c.dim('no keys yet, so nothing can be saved. Run: icarus init')}`);
-  console.log(`${c.dim(glyphs.accentBar)} Audit      ${c.success('SLH-DSA-SHA2-256s (FIPS 205) checkpoints')} ${c.dim('— icarus audit checkpoint/verify')}`);
+  console.log(`${c.dim(glyphs.accentBar)} Audit      ${c.success('every write is logged and signed, SLH-DSA (FIPS 205) checkpoints')} ${c.dim('— icarus audit verify')}`);
   if (!s.shards.length) return console.log(c.dim(`\nno shards yet — run: ${c.command('icarus ingest <dir> --org <name>')}`));
   console.log(`\n${c.system(glyphs.diamond)} ${heading('shards')}`);
   for (const sh of s.shards) {
@@ -1294,14 +1294,16 @@ function cmdKey(flags, cfg) {
 
 // `icarus verify`: proof that records are what was signed. Each signature covers the record's
 // text, vector, time, edges, its place in the store and how often it was rewritten; deletions are
-// signed too. With a slot id one record is checked, without one the whole store.
-// Exit code: 0 nothing wrong, 2 tampering or damage.
+// signed too. With a slot id one record is checked, without one the whole store, its audit log and
+// the rollback anchor.
+// Exit code: 0 nothing wrong, 2 tampering or damage, 3 rolled back to an earlier state.
 async function cmdVerify(flags, cfg) {
   const org = flags.org || 'default';
-  if (flags._[0] === undefined) return verifyWholeStore(org, cfg);
+  if (flags._[0] === undefined) return verifyWholeStore(org, cfg, flags.anchor);
+  if (flags.anchor) throw new Error('--anchor checks the whole store: leave out the slot id');
   const slotId = Number(flags._[0]);
   if (!Number.isInteger(slotId) || slotId < 0) throw new Error('usage: icarus verify [<slot_id>] --org <name>');
-  const r = await callMemory('verify_slot', { slot_id: slotId, org }, cfg);
+  const r = await callOnDisk('verify_slot', { slot_id: slotId, org }, cfg);
   const where = `slot ${c.path(slotId)} in "${c.path(org)}"`;
   if (!r.signed) return console.log(c.dim(`slot ${slotId} in "${org}": no signature recorded.`));
   const older = r.legacy ? ' (0.1.x signature: covers the text only)' : '';
@@ -1313,54 +1315,137 @@ async function cmdVerify(flags, cfg) {
   process.exitCode = 2;
 }
 
-async function verifyWholeStore(org, cfg) {
-  const r = await callMemory('verify_store', { org }, cfg);
+/** One line on what the rollback anchor says. Returns 3 when the store is older than it. */
+function printRollback(org, rollback) {
+  if (rollback.status === 'rolled_back') {
+    console.log(err(`store "${c.path(org)}" was ${c.bold('ROLLED BACK')}: ${rollback.reason}.`));
+    console.log(c.dim(`  Writing is refused. If this copy was put back on purpose: icarus anchor accept --org ${org}`));
+    return 3;
+  }
+  if (rollback.status === 'matches') console.log(c.dim(`  not rolled back: at or after write ${rollback.write}, the last one its anchor saw.`));
+  else console.log(c.dim(`  rollback not checked: ${rollback.reason}.`));
+  return 0;
+}
+
+function printAudit(org, audit) {
+  for (const f of audit.failures) console.log(err(`audit log of "${c.path(org)}": ${f}`));
+  console.log(c.dim(`  audit log: ${audit.entries} writes, ${audit.checkpointed} under a signed checkpoint, ${audit.failures.length} failures.`));
+  return audit.failures.length ? 2 : 0;
+}
+
+function readAnchorFile(file) {
+  try { return fs.readFileSync(file, 'utf8'); } catch (e) { throw new Error(`cannot read the anchor file: ${e.message}`); }
+}
+
+async function verifyWholeStore(org, cfg, anchorFile) {
+  const anchor = anchorFile ? readAnchorFile(anchorFile) : null;
+  const r = await callOnDisk('verify_store', { org }, cfg);
   if (r.storeError) console.log(err(`store "${c.path(org)}": ${r.storeError}`));
   for (const f of r.failures) console.log(err(`slot ${c.path(f.slotId)}: ${f.reason}`));
   console.log(`${r.verified} verified, ${r.deleted} signed deletions, ${r.unsigned.length} unsigned, ${r.failures.length} failed.`);
   if (r.legacy) console.log(c.dim('This store was written by 0.1.x: it can be read, not written, until it is migrated.'));
-  if (!r.ok) {
+  if (r.audit) printAudit(org, r.audit);
+  let rolledBack = 0;
+  if (!r.legacy) {
+    rolledBack = printRollback(org, r.rollback);
+    if (anchor) {
+      const given = await callOnDisk('anchor_check', { org, anchor }, cfg);
+      console.log(c.dim(`  against ${anchorFile}:`));
+      rolledBack = printRollback(org, given) || rolledBack;
+    }
+  }
+  const tampered = !!r.storeError || r.failures.length > 0 || r.unsigned.length > 0
+    || r.legacy || (r.audit?.failures.length > 0);
+  if (tampered) {
     console.log(err(`store "${c.path(org)}" did ${c.bold('NOT')} verify.`));
     process.exitCode = 2;
-  } else if (!r.legacy) {
-    console.log(ok(`store "${c.path(org)}": every record verifies. Rollback of the whole folder is not checked.`));
+  } else if (rolledBack) {
+    console.log(err(`store "${c.path(org)}" did ${c.bold('NOT')} verify.`));
+    process.exitCode = 3;
+  } else {
+    console.log(ok(`store "${c.path(org)}": every record and the audit log verify.`));
   }
 }
 
-// `icarus audit checkpoint|verify` — the hash-chain audit trail (SLH-DSA checkpoints, FIPS 205),
-// a DIFFERENT property from `icarus verify` above: that checks one memory's content against its
-// own signature; this checks that the SEQUENCE of write events hasn't been edited, reordered, or
-// had entries spliced out — real tamper detection verified this session by deleting an audit
-// entry directly and confirming the chain correctly reports broken, at the right position.
-function cmdAudit(flags, cfg) {
+// `icarus audit`: the signed log of writes. Every write is one entry, chained to the one before and
+// signed; checkpoints sign the chain with a second algorithm (SLH-DSA, FIPS 205). `icarus verify`
+// checks records against what was signed; this shows and checks the sequence of writes.
+async function cmdAudit(flags, cfg) {
   const sub = flags._[0];
   const org = flags.org || 'default';
   if (sub === 'checkpoint') {
-    const cp = checkpointAudit(cfg, org);
-    return console.log(ok(`checkpoint signed for "${c.path(org)}" at seq ${c.bold(cp.seq)} (${cp.signed_at}).`));
+    const { write } = await callMemory('audit_checkpoint', { org }, cfg);
+    return console.log(ok(`checkpoint signed for "${c.path(org)}" at write ${c.bold(write)}.`));
   }
-  if (sub === 'verify') {
-    const r = verifyAuditChain(cfg, org);
-    if (!r.entries) return console.log(c.dim(`org "${org}": no audit entries yet.`));
-    console.log(`${c.bold(r.entries)} audit entries for "${c.path(org)}".`);
-    if (!r.chainValid) {
-      console.log(err(`${c.bold('CHAIN BROKEN')} at seq ${r.brokenAt} — an entry was edited, reordered, or deleted.`));
-      process.exitCode = 1;
-      return;
+  if (sub === 'log') {
+    const from = flags.from === undefined ? 1 : Number(flags.from);
+    const limit = flags.limit === undefined ? 100 : Number(flags.limit);
+    if (!Number.isInteger(from) || from < 1 || !Number.isInteger(limit) || limit < 1) {
+      throw new Error('usage: icarus audit log [--from <write>] [--limit <n>] --org <name>');
     }
-    console.log(ok('hash chain intact (genesis → tip, no gaps).'));
-    if (!r.checkpoint) {
-      console.log(c.dim(`  no checkpoint signed yet — run: ${c.command(`icarus audit checkpoint --org ${org}`)}`));
-      return;
+    const rows = await callOnDisk('audit_list', { org, from, limit }, cfg);
+    for (const row of rows) {
+      const slots = row.slots.length > 8 ? `${row.slots.slice(0, 8).join(',')},… (${row.slots.length})` : row.slots.join(',');
+      console.log(`${String(row.write).padStart(6)}  ${new Date(row.timeMs).toISOString()}  ${row.op.padEnd(12)} ${row.source.padEnd(9)} slots ${slots || '-'}  ${c.dim(`${row.alg} ${row.keyId}`)}`);
     }
-    console.log(`  ${c.dim('latest checkpoint:')} seq ${r.checkpoint.seq}, signature ${r.checkpoint.valid ? c.success('valid') : c.error('INVALID')} (${r.checkpoint.signedAt})`);
-    if (r.checkpoint.entriesSinceCheckpoint > 0) {
-      console.log(c.dim(`  ${r.checkpoint.entriesSinceCheckpoint} entries since the last checkpoint are hash-chained but not yet signed — run: ${c.command(`icarus audit checkpoint --org ${org}`)}`));
-    }
-    if (!r.checkpoint.valid) process.exitCode = 1;
+    if (!rows.length) console.log(c.dim(`org "${org}": no writes from number ${from} on.`));
     return;
   }
-  throw new Error('usage: icarus audit <checkpoint|verify> --org <name>');
+  if (sub === 'verify') {
+    const r = await callOnDisk('audit_verify', { org }, cfg);
+    if (r.legacy) return printLegacyChain(org, r.chain);
+    if (r.storeError) console.log(err(`store "${c.path(org)}": ${r.storeError}`));
+    let code = r.audit ? printAudit(org, r.audit) : 0;
+    if (r.storeError) code = 2;
+    const rolledBack = printRollback(org, r.rollback);
+    code = code || rolledBack;
+    if (code) process.exitCode = code;
+    else console.log(ok(r.audit ? 'the audit log is complete and matches the store.' : `org "${org}": no writes yet.`));
+    return;
+  }
+  throw new Error('usage: icarus audit <verify|log|checkpoint> --org <name>');
+}
+
+/** The hash chain 0.1.x kept, for a store that is not migrated yet. */
+function printLegacyChain(org, r) {
+  if (!r.entries) return console.log(c.dim(`org "${org}": no audit entries from 0.1.x.`));
+  console.log(`${c.bold(r.entries)} audit entries written by 0.1.x for "${c.path(org)}".`);
+  if (!r.chainValid) {
+    console.log(err(`${c.bold('CHAIN BROKEN')} at entry ${r.brokenAt}: an entry was edited, reordered or deleted.`));
+    process.exitCode = 2;
+    return;
+  }
+  console.log(ok('hash chain unbroken. 0.1.x signed only its checkpoints, not each entry.'));
+  if (r.checkpoint) {
+    console.log(`  ${c.dim('latest checkpoint:')} entry ${r.checkpoint.seq}, signature ${r.checkpoint.valid ? c.success('valid') : c.error('INVALID')} (${r.checkpoint.signedAt})`);
+    if (!r.checkpoint.valid) process.exitCode = 2;
+  }
+}
+
+// `icarus anchor`: the rollback anchor is the last write seen of a store, kept outside the store.
+// A copy kept somewhere else (`anchor export`) catches a restore of everything on this machine.
+async function cmdAnchor(flags, cfg) {
+  const sub = flags._[0];
+  const org = flags.org || 'default';
+  if (sub === 'export') {
+    const anchor = await callOnDisk('anchor_export', { org }, cfg);
+    if (!flags.out) return console.log(anchor);
+    fs.writeFileSync(flags.out, `${anchor}\n`, { flag: 'wx', mode: 0o600 });
+    return console.log(ok(`anchor of "${c.path(org)}" written to ${c.path(flags.out)}. Keep it away from this machine.`));
+  }
+  if (sub === 'accept') {
+    if (!flags.yes) {
+      if (!process.stdin.isTTY) throw new Error('accepting a rolled back store needs --yes');
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      const answer = await new Promise((resolve) => rl.question(
+        `Accept "${org}" as it is now? Writes made after this copy are gone for good. Type yes: `, resolve));
+      rl.close();
+      if (answer.trim().toLowerCase() !== 'yes') return console.log(c.dim('nothing changed.'));
+    }
+    const { write } = await callMemory('anchor_accept', { org }, cfg);
+    return console.log(ok(`"${c.path(org)}" accepted as it is. The audit log records it as write ${write}.`));
+  }
+  throw new Error('usage: icarus anchor <export [--out <file>]|accept [--yes]> --org <name>');
 }
 
 // `icarus hook session-end` — the automatic-skill-generation counterpart to `icarus skill save`,
@@ -1560,6 +1645,7 @@ async function main() {
     return;
   }
 
+  setAuditSource('cli');
   const cfg = loadCfg();
   try {
     // Bare `icarus` (no subcommand) on a real TTY launches the interactive shell instead of the
@@ -1620,7 +1706,8 @@ async function main() {
       case 'graph': await require('./graph.js').run(flags); break;
       case 'skill': await cmdSkill(flags, cfg); break;
       case 'verify': await cmdVerify(flags, cfg); break;
-      case 'audit': cmdAudit(flags, cfg); break;
+      case 'audit': await cmdAudit(flags, cfg); break;
+      case 'anchor': await cmdAnchor(flags, cfg); break;
       case 'update': await cmdUpdate(flags, cfg); break;
       default:
         console.log(colorizeHelp(`icarus — memory filesystem CLI (the .amr engine)
@@ -1833,18 +1920,23 @@ async function main() {
                                         new signing key; earlier signatures still verify
   icarus key rewrap [--key-source <source>] [--key-file <path>]
                                         change the passphrase or where the key comes from
-  icarus verify [<slot_id>] --org <name>
+  icarus verify [<slot_id>] --org <name> [--anchor <file>]
                                         check ML-DSA (FIPS 204) signatures against what is stored
-                                        now: one record, or the whole store. Exit code 2 on
-                                        tampering or damage.
-  icarus audit checkpoint --org <name> sign the audit trail's current tip with SLH-DSA-SHA2-256s
-                                        (FIPS 205) — a separate key and algorithm from icarus
-                                        verify above, attesting the SEQUENCE of writes hasn't
-                                        been edited, reordered or spliced.
-  icarus audit verify --org <name>     replay the full hash chain from genesis + verify the
-                                        latest checkpoint's signature. Reports exactly where a
-                                        broken chain diverges, and how many entries since the
-                                        last checkpoint are chained but not yet signed.
+                                        now: one record, or the whole store with its audit log and
+                                        rollback anchor. Exit code 0 verified, 2 tampering or
+                                        damage, 3 rolled back to an earlier state.
+  icarus audit verify --org <name>     check every signature, link and checkpoint of the audit
+                                        log, and that the log and the store agree
+  icarus audit log --org <name> [--from <write>] [--limit <n>]
+                                        who wrote what, when
+  icarus audit checkpoint --org <name> sign the audit log as it is now with SLH-DSA-SHA2-256s
+                                        (FIPS 205), a second algorithm. Also made every 1024
+                                        writes.
+  icarus anchor export --org <name> [--out <file>]
+                                        the store's rollback anchor, to keep somewhere else and
+                                        give to verify --anchor
+  icarus anchor accept --org <name>     after restoring a backup on purpose: accept the store as
+                                        it is. The audit log records the decision.
 
   --pq recall (icarus recall --pq): an alternative to the default HNSW recall, not a universal
   upgrade — measured on real data, it builds much faster always, and queries FASTER than HNSW

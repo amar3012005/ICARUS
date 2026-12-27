@@ -200,7 +200,40 @@ export interface StoreCheck {
   storeError?: string
   /** Written by 0.1.x: readable, not writable until migrated. */
   legacy: boolean
+  /** The audit log checked against the store; absent for a store without one. */
+  audit?: AuditCheck
+  rollback: RollbackCheck
 }
+/** The audit log of a store: its chain, its signatures and its checkpoints. */
+export interface AuditCheck {
+  entries: number
+  /** The last write that an SLH-DSA checkpoint covers; 0 when there is none. */
+  checkpointed: number
+  failures: Array<string>
+}
+/** What the rollback anchor says. */
+export interface RollbackCheck {
+  /** `matches`, `rolled_back` or `not_checked`. */
+  status: string
+  /** The last write the anchor saw, when the store matches it. */
+  write?: number
+  reason?: string
+}
+/** One write as the audit log records it. */
+export interface AuditRow {
+  write: number
+  /** Milliseconds since 1970, by the clock of the writer. */
+  timeMs: number
+  op: string
+  source: string
+  keyId: string
+  alg: string
+  slots: Array<number>
+}
+/** Forget the rollback anchor of a tenant, for a tenant that is deleted on purpose. */
+export declare function forgetAnchor(dataRoot: string, orgId: string): void
+/** Where a write came from, for the audit log. Anything else is refused. */
+export declare function auditSources(): Array<string>
 /** An opened vault. Signs; never gives out a key. */
 export declare class KeyVault {
   /**
@@ -240,7 +273,33 @@ export declare class MnemeStore {
   verifySlot(slotId: number): SlotCheck
   /** True for a store written by 0.1.x: no signed ledger yet, so it opens for reading only. */
   isLegacy(): boolean
-  /** Check every slot of the store against the signature ledger. */
+  /** Name the program that writes, for the audit log: one of `audit_sources()`. */
+  setAuditSource(source: string): void
+  /**
+   * The writes from number `from_write` on, at most `limit`, as the audit log records them.
+   * `verify_all()` checks their signatures.
+   */
+  auditEntries(fromWrite: number, limit: number): Array<AuditRow>
+  /** The number of the last write. */
+  auditPosition(): number
+  /**
+   * Sign the head of the audit log with the SLH-DSA checkpoint key. Returns the number of
+   * the last write now covered. Done by itself every 1024 writes.
+   */
+  auditCheckpoint(): number
+  /** The rollback anchor of the store as it is now, as JSON, to keep somewhere else. */
+  anchorExport(): string
+  /** Compare the store with an anchor exported earlier. */
+  anchorCheck(anchor: string): RollbackCheck
+  /**
+   * Accept the store as it is although the anchor had seen a later or different state, for
+   * example after restoring a backup on purpose. The audit log records the decision.
+   */
+  anchorAccept(): void
+  /**
+   * Check every slot of the store against the signature ledger, the audit log and the
+   * rollback anchor. A missing anchor does not make `ok` false: look at `rollback`.
+   */
   verifyAll(): StoreCheck
   /**
    * Insert a memory (text + embedding). `valid_from` is nanoseconds (0 = unspecified).

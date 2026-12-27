@@ -38,7 +38,7 @@ test('a structured save, its update and its deletion are signed', opts, async ()
   assert.deepEqual(good(lib.verifySlot(saved.slot, cfg, 'sig-org')), SIGNED);
   const updated = await lib.updateStructuredMemory(saved.id, { content: 'synthetic updated fact' }, 'sig-org', cfg);
   assert.deepEqual(good(lib.verifySlot(updated.slot, cfg, 'sig-org')), SIGNED);
-  lib.deleteStructuredMemory(saved.id, 'test', 'sig-org', cfg);
+  lib.deleteStructuredMemory(saved.id, 'sig-org', cfg);
   const gone = lib.verifySlot(updated.slot, cfg, 'sig-org');
   assert.deepEqual({ ...good(gone), deleted: gone.deleted }, { ...SIGNED, deleted: true });
   const all = lib.verifyStore(cfg, 'sig-org');

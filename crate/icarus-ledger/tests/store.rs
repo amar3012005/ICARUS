@@ -7,19 +7,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use icarus_crypto::vault::{self, Credentials, NewSource, Vault};
-use icarus_ledger::{Error, KeyLocation, SignedShard, SlotStatus};
+use icarus_ledger::{AnchorPlace, AnchorStatus, Error, KeyLocation, SignedShard, SlotStatus};
 use mseg::{Filter, MemoryInput, Shard, SlotImage};
+use sha2::{Digest, Sha384};
 
 const DIM: usize = 4;
 const TENANT: &str = "acme";
 /// Every file of a store that holds, or vouches for, content.
-const STORE_FILES: [&str; 6] = [
+const STORE_FILES: [&str; 8] = [
     "shard.amr",
     "shard.vec",
     "shard.txt",
     "shard.edg",
     "shard.ledger",
     "shard.wal",
+    "audit.log",
+    "audit.checkpoints",
 ];
 
 struct World {
@@ -56,6 +59,29 @@ impl World {
         KeyLocation {
             dir: self.keys_dir(),
             pin: None,
+            anchors: AnchorPlace::Folder(self.anchors()),
+        }
+    }
+    /// Where the rollback anchors are kept: not part of any store.
+    fn anchors(&self) -> PathBuf {
+        self.root.path().join("anchors")
+    }
+    fn forget_anchor(&self) {
+        let _ = fs::remove_dir_all(self.anchors());
+    }
+    fn saved_anchors(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        fs::read_dir(self.anchors())
+            .into_iter()
+            .flatten()
+            .map(|file| file.unwrap().path())
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect()
+    }
+    fn put_anchors(&self, saved: &[(PathBuf, Vec<u8>)]) {
+        self.forget_anchor();
+        fs::create_dir_all(self.anchors()).unwrap();
+        for (path, bytes) in saved {
+            fs::write(path, bytes).unwrap();
         }
     }
     fn vault(&self) -> Vault {
@@ -102,6 +128,11 @@ fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 
 fn restore(dir: &Path, files: &BTreeMap<String, Vec<u8>>) {
     let _ = fs::remove_file(dir.join("shard.mnsw"));
+    for name in STORE_FILES {
+        if !files.contains_key(name) {
+            let _ = fs::remove_file(dir.join(name));
+        }
+    }
     for (name, bytes) in files {
         fs::write(dir.join(name), bytes).unwrap();
     }
@@ -248,6 +279,8 @@ fn a_change_to_any_signed_part_is_reported_and_never_signed_over() {
     ];
     for (what, change) in changes {
         restore(&world.dir(TENANT), &good);
+        // Going back to the good copy is a rollback, which is not what is tested here.
+        world.forget_anchor();
         let mut raw = Shard::open(&world.data(), TENANT, DIM).unwrap();
         let mut image = original[&0].clone().unwrap();
         change(&mut image);
@@ -301,7 +334,7 @@ fn no_single_byte_change_goes_unnoticed() {
             exhaustive
                 || match name.as_str() {
                     "shard.amr" => *at < 64 || *at >= 4096,
-                    "shard.ledger" => *at < 512 || *at % 13 == 0,
+                    "shard.ledger" | "audit.log" => *at < 512 || *at % 13 == 0,
                     _ => true,
                 }
         };
@@ -461,12 +494,30 @@ fn a_damaged_ledger_stops_writes_and_is_left_as_it_is() {
         );
     }
 
-    // Without its ledger a store counts as never signed: read-only.
+    // Taking the ledger and the write log away does not make it a store of an earlier ICARUS.
     restore(&dir, &good);
     fs::remove_file(dir.join("shard.ledger")).unwrap();
     fs::remove_file(dir.join("shard.wal")).unwrap();
     let mut store = world.open();
-    assert!(store.verify_all().unwrap().legacy);
+    assert!(store.verify_all().unwrap().store_error.is_some());
+    assert!(store.insert(&mut vault, mem("x", 1.0)).is_err());
+    drop(store);
+
+    // With the audit log gone as well it looks like one, and the anchor says otherwise.
+    fs::remove_file(dir.join("audit.log")).unwrap();
+    let mut store = world.open();
+    let report = store.verify_all().unwrap();
+    assert!(report.legacy && !report.ok());
+    assert!(matches!(report.rollback, AnchorStatus::RolledBack(_)));
+    assert!(matches!(
+        store.insert(&mut vault, mem("x", 1.0)),
+        Err(Error::RolledBack(_))
+    ));
+    drop(store);
+
+    // Without an anchor it is taken for one, and stays read-only.
+    world.forget_anchor();
+    let mut store = world.open();
     assert!(matches!(
         store.insert(&mut vault, mem("x", 1.0)),
         Err(Error::NeedsMigration)
@@ -557,6 +608,7 @@ fn crash_child() {
     let keys = KeyLocation {
         dir: root.join("home/keys"),
         pin: None,
+        anchors: AnchorPlace::Folder(root.join("anchors")),
     };
     let mut store = SignedShard::open(&root.join("data"), TENANT, DIM, keys).unwrap();
     match std::env::var("ICARUS_TEST_OP").unwrap().as_str() {
@@ -597,9 +649,14 @@ fn a_crash_at_any_step_leaves_the_write_whole_or_absent() {
     let dir = world.dir(TENANT);
     let start = snapshot(&dir);
     let before = seen(&world);
+    let anchors = world.saved_anchors();
+    let put_back = || {
+        restore(&dir, &start);
+        world.put_anchors(&anchors);
+    };
 
     for op in ["insert", "rewrite", "edge", "update", "delete"] {
-        restore(&dir, &start);
+        put_back();
         assert!(!crash(&world, op, "nowhere"), "{op} did not finish");
         let after = seen(&world);
         assert_ne!(after, before, "{op}");
@@ -611,6 +668,8 @@ fn a_crash_at_any_step_leaves_the_write_whole_or_absent() {
             "after-apply",
             "ledger-partial",
             "after-ledger",
+            "audit-partial",
+            "after-audit",
             "checkpoint-engine-flushed",
             "checkpoint-ledger-synced",
             "checkpoint-wal-tmp",
@@ -619,7 +678,7 @@ fn a_crash_at_any_step_leaves_the_write_whole_or_absent() {
             points.push("mid-apply");
         }
         for point in points {
-            restore(&dir, &start);
+            put_back();
             assert!(crash(&world, op, point), "{op}: never reached {point}");
             let mut store = world.open();
             let report = store.verify_all().unwrap();
@@ -663,4 +722,343 @@ fn a_crash_while_compacting_the_ledger_loses_nothing() {
     assert_clean(&mut store);
     drop(store);
     assert_clean(&mut world.open());
+}
+
+// --- the audit log and the rollback anchor ----------------------------------------------------
+
+/// A log file cut into its header and its frames.
+fn frames(bytes: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let tenant = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
+    let mut at = 8 + 2 + 2 + 16 + tenant + 8;
+    let header = bytes[..at].to_vec();
+    let mut out = Vec::new();
+    while at < bytes.len() {
+        let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        out.push(bytes[at..at + 16 + len].to_vec());
+        at += 16 + len;
+    }
+    (header, out)
+}
+
+fn joined(header: &[u8], frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = header.to_vec();
+    frames.iter().for_each(|f| out.extend_from_slice(f));
+    out
+}
+
+/// A frame with its body changed and its checksum made right again, as someone who means it
+/// would do.
+fn reframed(frame: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut body = frame[8..frame.len() - 8].to_vec();
+    change(&mut body);
+    let len = body.len() as u32;
+    let mut summed = len.to_le_bytes().to_vec();
+    summed.extend_from_slice(&body);
+    let mut out = len.to_le_bytes().to_vec();
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&Sha384::digest(&summed)[..8]);
+    out
+}
+
+/// A record or an audit entry with its signature taken off.
+fn unsigned(body: &mut Vec<u8>) {
+    let signed = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+    body.truncate(4 + signed);
+    body.extend_from_slice(&0u32.to_le_bytes());
+}
+
+/// The last byte of what was signed, just before the signature.
+fn edit_signed_part(body: &mut [u8]) {
+    let signed = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+    body[4 + signed - 1] ^= 1;
+}
+
+fn assert_reported(world: &World, what: &str) {
+    let mut store = world.open();
+    let report = store.verify_all().unwrap();
+    assert!(!report.ok(), "{what}: {report:?}");
+}
+
+#[test]
+fn a_signature_taken_away_is_reported() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    populate(&mut store, &mut vault);
+    drop(store);
+    let dir = world.dir(TENANT);
+    let good = snapshot(&dir);
+
+    for file in ["shard.ledger", "audit.log"] {
+        let (header, all) = frames(&good[file]);
+        for at in [0, all.len() / 2, all.len() - 1] {
+            // The signature alone.
+            let mut altered = all.clone();
+            altered[at] = reframed(&altered[at], unsigned);
+            restore(&dir, &good);
+            fs::write(dir.join(file), joined(&header, &altered)).unwrap();
+            assert_reported(&world, &format!("{file}: signature {at} removed"));
+
+            // The whole line.
+            let mut altered = all.clone();
+            altered.remove(at);
+            restore(&dir, &good);
+            fs::write(dir.join(file), joined(&header, &altered)).unwrap();
+            assert_reported(&world, &format!("{file}: entry {at} removed"));
+        }
+    }
+}
+
+#[test]
+fn an_edited_or_cut_audit_log_is_reported() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    populate(&mut store, &mut vault);
+    let report = store.verify_all().unwrap();
+    let audit = report.audit.unwrap();
+    assert_eq!(audit.entries, store.position().0);
+    assert!(audit.failures.is_empty());
+    drop(store);
+    let dir = world.dir(TENANT);
+    let good = snapshot(&dir);
+    let (header, all) = frames(&good["audit.log"]);
+    let last = all.len() - 1;
+    let middle = all.len() / 2;
+
+    type Edit = Box<dyn Fn(&mut Vec<Vec<u8>>)>;
+    let cases: [(&str, Edit); 7] = [
+        ("cut short", Box::new(move |f| f.truncate(middle))),
+        ("emptied", Box::new(|f| f.clear())),
+        ("reordered", Box::new(move |f| f.swap(middle, middle + 1))),
+        ("repeated", Box::new(move |f| f.push(f[last].clone()))),
+        (
+            "an old entry edited",
+            Box::new(move |f| f[middle] = reframed(&f[middle], |b| edit_signed_part(b))),
+        ),
+        (
+            "the last entry edited",
+            Box::new(move |f| f[last] = reframed(&f[last], |b| edit_signed_part(b))),
+        ),
+        (
+            "an old signature edited",
+            Box::new(move |f| f[middle] = reframed(&f[middle], |b| *b.last_mut().unwrap() ^= 1)),
+        ),
+    ];
+    for (what, edit) in cases {
+        let mut altered = all.clone();
+        edit(&mut altered);
+        restore(&dir, &good);
+        fs::write(dir.join("audit.log"), joined(&header, &altered)).unwrap();
+        assert_reported(&world, what);
+    }
+
+    restore(&dir, &good);
+    fs::remove_file(dir.join("audit.log")).unwrap();
+    let mut store = world.open();
+    let report = store.verify_all().unwrap();
+    assert!(report.store_error.unwrap().contains("audit log is missing"));
+    assert!(store.insert(&mut vault, mem("x", 1.0)).is_err());
+}
+
+#[test]
+fn an_older_copy_of_the_whole_store_is_reported_and_not_written_to() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    populate(&mut store, &mut vault);
+    drop(store);
+    let dir = world.dir(TENANT);
+    let old = snapshot(&dir);
+
+    let mut store = world.open();
+    store.insert(&mut vault, mem("written later", 8.0)).unwrap();
+    assert!(matches!(store.rollback(), AnchorStatus::Matches { .. }));
+    let exported = store.anchor_export().unwrap();
+    drop(store);
+
+    restore(&dir, &old);
+    let mut store = world.open();
+    let report = store.verify_all().unwrap();
+    assert!(!report.ok());
+    assert!(matches!(report.rollback, AnchorStatus::RolledBack(_)));
+    // Nothing is wrong inside the copy itself: only the anchor knows.
+    assert!(report.store_error.is_none() && report.failures.is_empty());
+    assert!(report.audit.unwrap().failures.is_empty());
+    assert_eq!(store.get(0).unwrap().text, "alpha rewritten");
+    for refused in [
+        store.insert(&mut vault, mem("x", 1.0)).map(drop),
+        store.rewrite_text(&mut vault, 0, "x"),
+        store.delete(&mut vault, 0),
+    ] {
+        assert!(matches!(refused, Err(Error::RolledBack(_))), "{refused:?}");
+    }
+    assert!(matches!(
+        store.audit_checkpoint(&mut vault),
+        Err(Error::RolledBack(_))
+    ));
+
+    // Accepting it is possible, deliberate, and written down.
+    store.set_source("cli").unwrap();
+    store.anchor_accept(&mut vault).unwrap();
+    let accepted = store.audit_entries(store.position().0, 1).unwrap();
+    assert_eq!(
+        (accepted[0].op.name(), accepted[0].source.as_str()),
+        ("anchor-reset", "cli")
+    );
+    store.insert(&mut vault, mem("carry on", 9.0)).unwrap();
+    assert_clean(&mut store);
+    // The copy of the anchor kept elsewhere still says what happened.
+    assert!(matches!(
+        store.check_anchor(&exported).unwrap(),
+        AnchorStatus::RolledBack(_)
+    ));
+    drop(store);
+    assert_clean(&mut world.open());
+}
+
+#[test]
+fn without_an_anchor_rollback_is_not_checked_and_says_so() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    populate(&mut store, &mut vault);
+    let exported = store.anchor_export().unwrap();
+    drop(store);
+    world.forget_anchor();
+
+    let mut store = world.open();
+    let report = store.verify_all().unwrap();
+    assert!(report.ok());
+    assert!(matches!(report.rollback, AnchorStatus::NotChecked(_)));
+    assert!(matches!(
+        store.check_anchor(&exported).unwrap(),
+        AnchorStatus::Matches { .. }
+    ));
+    drop(store);
+    // Looking never makes an anchor.
+    assert!(world.saved_anchors().is_empty());
+    let mut store = world.open();
+    store.insert(&mut vault, mem("x", 1.0)).unwrap();
+    assert!(matches!(store.rollback(), AnchorStatus::Matches { .. }));
+    drop(store);
+    assert_eq!(world.saved_anchors().len(), 1);
+}
+
+#[test]
+fn a_deleted_store_is_not_quietly_started_again() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    store.insert(&mut vault, mem("was here", 1.0)).unwrap();
+    drop(store);
+    fs::remove_dir_all(world.dir(TENANT)).unwrap();
+
+    let mut store = world.open();
+    let report = store.verify_all().unwrap();
+    assert!(!report.ok());
+    assert!(matches!(report.rollback, AnchorStatus::RolledBack(_)));
+    assert!(matches!(
+        store.insert(&mut vault, mem("x", 1.0)),
+        Err(Error::RolledBack(_))
+    ));
+    assert!(!world.dir(TENANT).join("shard.ledger").exists());
+    store.anchor_accept(&mut vault).unwrap();
+    store.insert(&mut vault, mem("anew", 1.0)).unwrap();
+    assert_clean(&mut store);
+}
+
+#[test]
+fn an_older_vault_is_a_rollback_too() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    store.insert(&mut vault, mem("one", 1.0)).unwrap();
+    drop(store);
+    let old_store = snapshot(&world.dir(TENANT));
+    let old_vault = fs::read(world.keys_dir().join("vault.json")).unwrap();
+    vault.rotate_signing_key("other", None).unwrap();
+    vault.rotate_signing_key(TENANT, None).unwrap();
+    world.open().insert(&mut vault, mem("two", 2.0)).unwrap();
+
+    restore(&world.dir(TENANT), &old_store);
+    fs::write(world.keys_dir().join("vault.json"), old_vault).unwrap();
+    let mut store = world.open();
+    assert!(matches!(store.rollback(), AnchorStatus::RolledBack(_)));
+    assert!(!store.verify_all().unwrap().ok());
+}
+
+#[test]
+fn a_checkpoint_shows_that_the_log_was_cut_without_any_anchor() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    populate(&mut store, &mut vault);
+    drop(store);
+    let dir = world.dir(TENANT);
+    let old = snapshot(&dir);
+
+    let mut store = world.open();
+    store.insert(&mut vault, mem("attested", 8.0)).unwrap();
+    let covered = store.audit_checkpoint(&mut vault).unwrap();
+    assert_eq!(covered, store.position().0);
+    store
+        .insert(&mut vault, mem("not yet attested", 9.0))
+        .unwrap();
+    let audit = store.verify_all().unwrap().audit.unwrap();
+    assert_eq!((audit.checkpointed, audit.entries), (covered, covered + 1));
+    drop(store);
+    let newest = snapshot(&dir);
+    world.forget_anchor();
+
+    restore(&dir, &old);
+    fs::write(dir.join("audit.checkpoints"), &newest["audit.checkpoints"]).unwrap();
+    let mut store = world.open();
+    let why = store.verify_all().unwrap().store_error.unwrap();
+    assert!(why.contains("it was cut"), "{why}");
+    assert!(store.insert(&mut vault, mem("x", 1.0)).is_err());
+    drop(store);
+
+    restore(&dir, &newest);
+    let (header, mut all) = frames(&newest["audit.checkpoints"]);
+    all[0] = reframed(&all[0], |b| *b.last_mut().unwrap() ^= 1);
+    fs::write(dir.join("audit.checkpoints"), joined(&header, &all)).unwrap();
+    let mut store = world.open();
+    let audit = store.verify_all().unwrap().audit.unwrap();
+    assert!(
+        audit
+            .failures
+            .iter()
+            .any(|f| f.contains("not validly signed")),
+        "{audit:?}"
+    );
+}
+
+#[test]
+fn only_a_known_source_is_written_to_the_log() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    assert!(store.set_source("someone else").is_err());
+    store.set_source("mcp").unwrap();
+    store.insert(&mut vault, mem("one", 1.0)).unwrap();
+    store.add_edge(&mut vault, 0, 0, 1, 1).unwrap();
+    store.set_source("daemon").unwrap();
+    store.delete(&mut vault, 0).unwrap();
+    let log = store.audit_entries(1, 10).unwrap();
+    let said: Vec<_> = log
+        .iter()
+        .map(|e| (e.seq, e.op.name(), e.source.as_str(), e.changes.len()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (1, "insert", "mcp", 1),
+            (2, "link", "mcp", 1),
+            (3, "delete", "daemon", 1)
+        ]
+    );
+    assert!(log[2].changes[0].deleted);
+    assert_eq!(store.audit_entries(3, 10).unwrap().len(), 1);
 }

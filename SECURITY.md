@@ -42,14 +42,19 @@ store is migrated.
 
 ### Known limitations of the signing layer
 
-- **A removed store file or an older copy of the whole folder is not detected yet.** Someone who
-  can write to the data folder can put back an earlier, correctly signed state of it, or remove
-  records together with their ledger entries. A signed manifest and an anchor outside the folder
-  are planned for this.
+- **An older copy of the whole folder is only detected with an anchor.** Every record in an
+  earlier copy is correctly signed. ICARUS keeps an anchor (the last write number and the head of
+  the audit log) in the OS key store on macOS and Windows, and otherwise in a state folder outside
+  the data folder (`ICARUS_ANCHOR_DIR`). Someone who can replace both the data folder and the
+  anchor can roll back unnoticed. `icarus anchor export` writes a copy to keep elsewhere. With no
+  anchor, verification says "rollback not checked".
 - **Signed is not true.** A signature proves who wrote a record and that it did not change, not
   that what it says is correct.
-- **The search indexes are derived and not signed** (`shard.mnsw`, compressed codes). Changing
-  them can change which records a search returns, not what a returned record says.
+- **The search data is derived and not signed**: the graph index (`shard.mnsw`), the codebook
+  (`.mpq`) and the compressed codes in each slot. `icarus verify` does not check them. Changing
+  them can change which records a search returns or their order, not what a returned record says.
+- **A running process keeps the files it opened.** Before restoring a backup under a running
+  daemon, stop it (`icarus daemon stop`).
 - **A swapped vault is only detected with the fingerprint pin.** Someone who can write to
   `~/.icarus/keys` can replace the whole vault with their own. Set `ICARUS_ROOT_FINGERPRINT` to
   the fingerprint `icarus init` printed, and keep it elsewhere.
@@ -61,6 +66,32 @@ store is migrated.
   passphrase in its environment. The passphrase goes over the loopback interface only, after the
   daemon has proved it holds the daemon token. With a keychain or key file source, any process
   that can read the daemon token can ask the daemon to write.
+
+### The audit log
+
+Every committed write is also one signed entry in `audit.log`, chained to the entry before it: what
+changed (record ids, generations and hashes), when, and which program wrote it. It holds no memory
+text and no free-text reason. The head of the chain is signed with a second algorithm,
+SLH-DSA-SHA2-256s, every 1024 writes and on demand (`icarus audit checkpoint`). A removed, moved or
+altered entry, a removed record and a log cut short are reported by `icarus verify` and
+`icarus audit verify`. Writes after the last checkpoint rest on ML-DSA alone, and a clean cut of
+both the store and the log back to an earlier write is what the anchor is for.
+
+### Checking a store without ICARUS
+
+`verifier/icarus_verify.py` checks a tenant folder with Python's standard library only. It has its
+own FIPS 204 and FIPS 205 verification code and shares nothing with the Rust engine. It needs the
+files, the public half of the vault and the root fingerprint you noted; no passphrase and no secret.
+
+```bash
+python3 -I verifier/icarus_verify.py ~/.icarus/data/acme --keys ~/.icarus/keys \
+    --root <fingerprint> --anchor acme-anchor.json
+```
+
+Exit status: 0 verified and not older than the anchor, 1 cannot be read, 2 altered or damaged,
+3 rolled back, 4 wrong or missing fingerprint, 5 verified but rollback not checked. Run it on a
+stopped store or a copy. It passes NIST's ACVP signature-verification vectors for the sets it uses
+(a subset is in `verifier/testdata/`). That is a correctness test, not an audit or a validation.
 
 ### NOT provided
 

@@ -11,6 +11,15 @@ const crypto = require('crypto');
 // so they must not be forced to load the native addon just because this file was required.
 function getMnemeStore() { return require('./index.js').MnemeStore; }
 const keys = require('./keys.js');
+const { AsyncLocalStorage } = require('async_hooks');
+
+// The audit log names the program behind every write. A process says who it is once; the daemon
+// says it per request, for the client it writes for.
+let processSource = 'node';
+const requestSource = new AsyncLocalStorage();
+function setAuditSource(source) { processSource = source; }
+function auditSource() { return requestSource.getStore() || processSource; }
+function withAuditSource(source, operation) { return requestSource.run(source, operation); }
 
 // A shard takes an exclusive flock for the lifetime of its open handle. Each `icarus` CLI
 // invocation is a short-lived process — one open, one command, process exits, lock releases
@@ -152,7 +161,9 @@ const SIGN_KEYS_DIR = keys.KEYS_DIR;
  * opened vault so that a passphrase typed once covers this process. */
 function requireSigner(cfg, org) {
   keys.requireSigner(cfg, org);
-  openStore(cfg, org).attachVault(keys.unlock(cfg));
+  const store = openStore(cfg, org);
+  store.setAuditSource(auditSource());
+  store.attachVault(keys.unlock(cfg));
 }
 
 /** A store written by 0.1.x keeps its signatures beside the data, over slot id and text only.
@@ -190,109 +201,67 @@ function verifyStore(cfg, org) {
   return openStore(cfg, org).verifyAll();
 }
 
-// Audit trail — a hash-chained, append-only log of write events with SLH-DSA (FIPS 205) signed
-// checkpoints. A DIFFERENT property from signSlot()/verifySlot() above: signing proves "this
-// memory's content matches what was signed"; the audit trail proves "the SEQUENCE of write
-// events itself hasn't been edited, reordered, or had entries deleted". The checkpoint key is a
-// separate key and algorithm from the per-memory ML-DSA signing keys, on purpose, so the two do
-// not rest on the same cryptographic assumption.
-const GENESIS_HASH = '0'.repeat(64);
+// The audit log. The engine writes one signed, hash-chained entry for every write, checks it
+// against the store and signs checkpoints over it with SLH-DSA (FIPS 205). This file only asks.
+function auditVerify(cfg, org) {
+  const store = openStore(cfg, org);
+  if (store.isLegacy()) return { legacy: true, chain: verifyLegacyChain(cfg, org) };
+  const r = store.verifyAll();
+  return { legacy: false, storeError: r.storeError || null, audit: r.audit || null, rollback: r.rollback };
+}
 
-function auditChainPath(cfg, org) { return path.join(cfg.dataRoot, org, 'audit.jsonl'); }
-function checkpointsPath(cfg, org) { return path.join(cfg.dataRoot, org, 'checkpoints.jsonl'); }
+function auditList(cfg, org, from = 1, limit = 100) {
+  return openStore(cfg, org).auditEntries(from, limit);
+}
 
+function auditCheckpoint(cfg, org) {
+  requireSigner(cfg, org);
+  return { write: openStore(cfg, org).auditCheckpoint() };
+}
+
+/** What `verify --anchor` and `anchor export` need: the anchor is public, it holds no secret. */
+function anchorExport(cfg, org) { return openStore(cfg, org).anchorExport(); }
+function anchorCheck(cfg, org, anchor) { return openStore(cfg, org).anchorCheck(anchor); }
+function anchorAccept(cfg, org) {
+  requireSigner(cfg, org);
+  const store = openStore(cfg, org);
+  store.anchorAccept();
+  return { write: store.auditPosition() };
+}
+
+// 0.1.x kept its own hash chain beside the data. It is still read until the store is migrated;
+// nothing writes it any more.
 function readJsonl(p) {
   if (!fs.existsSync(p)) return [];
   return fs.readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => {
     try { return JSON.parse(l); } catch (_) { return null; }
-  }).filter(Boolean);
+  });
 }
 
-/** The exact bytes hashed into the chain for one entry — MUST stay stable, same reasoning as
- * canonicalPayload() above: this format IS the contract a verifier reconstructs independently. */
-function entryHashInput(prevHash, seq, event, slotId, at) {
-  return `${prevHash}|${seq}|${event}|${slotId}|${at}`;
-}
-
-/** Append one hash-chained event to org's audit trail. Never throws past logging — same
- * fail-open posture as signSlot(): an audit-trail write failure must not turn a successful
- * insert into a failed one.
- *
- * `meta` is real provenance riding ALONGSIDE the chain, not part of it: the native .amr engine
- * has no free-form metadata field on a memory itself (checked MemoryInput's real fields — just
- * text/vector/entity_bitmap/adjacency/valid_from/created_at/layer), so "where did this slot come
- * from" has nowhere else to live. Deliberately excluded from entryHashInput()/verifyAuditChain()
- * — the hash chain's job is proving the SEQUENCE of writes wasn't reordered/spliced, not
- * attesting to descriptive metadata, and folding meta into the hash would break every audit
- * chain written before this field existed. `meta.source` identifies which code path created the
- * slot (save-local/save-cloud/ingest-local/ingest-evidence/skill/...); `meta.sourceFile` is the
- * originating file/document name for evidence, when there is one. */
-function appendAuditEntry(cfg, org, event, slotId, meta = null) {
-  try {
-    const p = auditChainPath(cfg, org);
-    const entries = readJsonl(p);
-    const prevHash = entries.length ? entries[entries.length - 1].hash : GENESIS_HASH;
-    const seq = entries.length;
-    const at = new Date().toISOString();
-    const hash = crypto.createHash('sha256').update(entryHashInput(prevHash, seq, event, slotId, at)).digest('hex');
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    const line = { seq, event, slot_id: slotId, prev_hash: prevHash, hash, at, org };
-    if (meta && meta.source) line.source = meta.source;
-    if (meta && meta.sourceFile) line.source_file = meta.sourceFile;
-    fs.appendFileSync(p, JSON.stringify(line) + '\n');
-    return true;
-  } catch (e) {
-    console.error(`icarus: audit trail append failed (${e.message}) — write itself still succeeded.`);
-    return false;
-  }
-}
-
-/** Sign the audit chain's CURRENT tip with SLH-DSA. Anyone holding the public verifying key can
- * later confirm the chain really was in this exact state at this time — a checkpoint doesn't
- * protect entries written after it (the next checkpoint does), which is why `verifyAuditChain`
- * below reports how many entries sit unattested past the latest checkpoint. */
-function checkpointAudit(cfg, org) {
-  const entries = readJsonl(auditChainPath(cfg, org));
-  if (!entries.length) throw new Error(`org "${org}" has no audit entries yet — nothing to checkpoint`);
-  const tip = entries[entries.length - 1];
-  const payload = Buffer.from(`checkpoint|${tip.seq}|${tip.hash}`, 'utf8');
-  const signed = keys.signCheckpoint(cfg, payload);
-  const record = {
-    seq: tip.seq, hash: tip.hash, key_id: signed.keyId, alg: signed.alg,
-    signature: signed.signature.toString('base64'), signed_at: new Date().toISOString(),
-  };
-  fs.appendFileSync(checkpointsPath(cfg, org), JSON.stringify(record) + '\n');
-  return record;
-}
-
-/** Full independent verification: (1) replay the ENTIRE chain from genesis, recomputing each
- * entry's hash from its own recorded fields and confirming it matches both the entry's own
- * `hash` AND the next entry's `prev_hash` — this is what catches a deleted/reordered/edited
- * entry anywhere in history, not just at the tip. (2) verify the latest checkpoint's SLH-DSA
- * signature against its recorded (seq, hash) — proving that exact state was cryptographically
- * attested, not just internally self-consistent. */
-function verifyAuditChain(cfg, org) {
-  const entries = readJsonl(auditChainPath(cfg, org));
-  if (!entries.length) return { entries: 0, chainValid: true, checkpoint: null };
-  let prevHash = GENESIS_HASH;
+function verifyLegacyChain(cfg, org) {
+  const entries = readJsonl(path.join(cfg.dataRoot, org, 'audit.jsonl'));
+  let prevHash = '0'.repeat(64);
   let chainValid = true;
   let brokenAt = null;
-  for (const e of entries) {
-    const recomputed = crypto.createHash('sha256').update(entryHashInput(prevHash, e.seq, e.event, e.slot_id, e.at)).digest('hex');
-    if (recomputed !== e.hash || e.prev_hash !== prevHash) {
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const recomputed = e && crypto.createHash('sha256')
+      .update(`${prevHash}|${e.seq}|${e.event}|${e.slot_id}|${e.at}`).digest('hex');
+    if (!e || e.seq !== i || recomputed !== e.hash || e.prev_hash !== prevHash) {
       chainValid = false;
-      brokenAt = e.seq;
+      brokenAt = i;
       break;
     }
     prevHash = e.hash;
   }
-  const checkpoints = readJsonl(checkpointsPath(cfg, org));
+  const checkpoints = readJsonl(path.join(cfg.dataRoot, org, 'checkpoints.jsonl'));
   let checkpoint = null;
   if (checkpoints.length) {
     const cp = checkpoints[checkpoints.length - 1];
-    const payload = Buffer.from(`checkpoint|${cp.seq}|${cp.hash}`, 'utf8');
-    const sigValid = keys.verifyCheckpoint(cp.key_id, payload, Buffer.from(String(cp.signature || ''), 'base64'));
-    checkpoint = { seq: cp.seq, signedAt: cp.signed_at, valid: sigValid, unattestedSince: cp.seq + 1, entriesSinceCheckpoint: entries.length - 1 - cp.seq };
+    const valid = !!cp && entries[cp.seq]?.hash === cp.hash
+      && keys.verifyCheckpoint(cp.key_id, Buffer.from(`checkpoint|${cp.seq}|${cp.hash}`, 'utf8'),
+        Buffer.from(String(cp.signature || ''), 'base64'));
+    checkpoint = { seq: cp?.seq ?? null, signedAt: cp?.signed_at ?? null, valid };
   }
   return { entries: entries.length, chainValid, brokenAt, checkpoint };
 }
@@ -430,16 +399,32 @@ function deleteOrgShard(cfg, org) {
   openStore(cfg, org);
   _storeCache.delete(`${cfg.dataRoot}::${org}`);
   fs.rmSync(dir, { recursive: true, force: true });
+  // Deleted on purpose: an org made again under this name must not count as a rollback.
+  require('./native.js').forgetAnchor(cfg.dataRoot, org);
 }
 
 function loadCfg() {
   const repoDataRoot = findRepoIcarusDataRoot();
+  const defaults = defaultCfg(repoDataRoot);
+  let saved;
   try {
-    const cfg = JSON.parse(fs.readFileSync(CFG_PATH, 'utf8'));
-    if (repoDataRoot) cfg.dataRoot = repoDataRoot; // per-repo shard takes priority over the global one
-    return cfg;
+    saved = JSON.parse(fs.readFileSync(CFG_PATH, 'utf8'));
   } catch (_) {
-    return {
+    return defaults;
+  }
+  // A file that sets only some keys keeps the defaults for the rest.
+  const cfg = { ...saved };
+  if (cfg.dataRoot == null) cfg.dataRoot = defaults.dataRoot;
+  if (cfg.dim == null) cfg.dim = defaults.dim;
+  for (const key of ['embeddings', 'llm', 'hivemind']) {
+    if (defaults[key]) cfg[key] = { ...defaults[key], ...(saved[key] || {}) };
+  }
+  if (repoDataRoot) cfg.dataRoot = repoDataRoot; // per-repo shard takes priority over the global one
+  return cfg;
+}
+
+function defaultCfg(repoDataRoot) {
+  return {
       dataRoot: repoDataRoot || path.join(HOME, 'data'),
       dim: 1024,
       // No `enabled` flag to flip — presence of a key (env var OR stored) is what turns on
@@ -476,8 +461,7 @@ function loadCfg() {
       // attempts to read or reuse Claude Code's own login session, by design.
       llm: { disabled: false, provider: 'openrouter', endpoint: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-3.5-haiku', apiKey: null },
       hivemind: { connected: false },
-    };
-  }
+  };
 }
 function saveCfg(cfg) {
   fs.mkdirSync(HOME, { recursive: true });
@@ -827,7 +811,6 @@ async function skillSave(transcript, org, cfg) {
     const store = openStore(cfg, org);
     const zero = new Float32Array(cfg.dim);
     const slotId = store.insertLayered(md, zero, Date.now(), LAYER_SKILL);
-    appendAuditEntry(cfg, org, 'insert', slotId, { source: 'skill-save', sourceFile: `${slug}.md` });
     store.flush();
   } catch (e) {
     // A refused write (keys, tampering, a store that needs migration) is never hidden.
@@ -1091,7 +1074,6 @@ async function ingestDir(dir, org, cfg, onProgress) {
           batch.forEach((t, j) => {
             const text = `${path.basename(f)}\n${t}`;
             const slotId = store.insert(text, vecs[j], Date.now());
-            appendAuditEntry(cfg, org, 'insert', slotId, { source: 'ingest-local', sourceFile: path.basename(f) });
             n++;
           });
           usedVectors = true;
@@ -1104,7 +1086,6 @@ async function ingestDir(dir, org, cfg, onProgress) {
           for (const t of batch) {
             const text = `${path.basename(f)}\n${t}`;
             const slotId = store.insert(text, zero, Date.now());
-            appendAuditEntry(cfg, org, 'insert', slotId, { source: 'ingest-local', sourceFile: path.basename(f) });
             n++;
           }
           nextChunk += batch.length;
@@ -1114,7 +1095,6 @@ async function ingestDir(dir, org, cfg, onProgress) {
       for (const t of chunks.slice(nextChunk)) {
         const text = `${path.basename(f)}\n${t}`;
         const slotId = store.insert(text, zero, Date.now());
-        appendAuditEntry(cfg, org, 'insert', slotId, { source: 'ingest-local', sourceFile: path.basename(f) });
         n++;
       }
     }
@@ -1604,7 +1584,6 @@ async function saveLocalMemory(text, org, cfg, opts = {}) {
   // correct by coincidence, since the engine's own default layer also happens to be 0). Fixed to
   // call insertLayered() with a real timestamp AND an explicit layer.
   const slotId = store.insertLayered(text, vec, Date.now(), LAYER_MEMORY);
-  appendAuditEntry(cfg, org, 'insert', slotId, { source: opts.viaCloud ? 'save-cloud-mirror' : 'save-local' });
   if (vectorMode) store.enableHnsw();
   store.flush();
   return slotId;
@@ -1772,7 +1751,6 @@ async function saveStructuredMemory(content, org, cfg, opts = {}) {
   }
   const storedText = JSON.stringify(rec);
   const slotId = store.insertLayered(storedText, vec, now.getTime(), LAYER_MEMORY);
-  appendAuditEntry(cfg, org, 'insert', slotId, { source: 'save-memory-structured', sourceFile: opts.title || null });
   let edge = null;
   if (opts.relationship && opts.relatedTo) {
     const relType = REL_WORD_TO_TYPE[opts.relationship.toLowerCase()];
@@ -1873,15 +1851,14 @@ async function updateStructuredMemory(memoryId, patch, org, cfg) {
     try { store.rewriteText(slot, JSON.stringify({ ...old, is_latest: false })); }
     catch (_) { /* best-effort — the correction itself already succeeded above either way */ }
   }
-  appendAuditEntry(cfg, org, 'update', newSlot, { source: 'update-memory', sourceFile: null });
   store.flush();
   return { id: memoryId, slot: newSlot };
 }
 
 /** Permanently deletes (tombstones) a memory by id — native delete(), matching HIVEMIND's real
- * hivemind_delete_memory semantics. `reason` is audit-only (never sent anywhere, just recorded
- * locally for "why was this removed" later). */
-function deleteStructuredMemory(memoryId, reason, org, cfg) {
+ * hivemind_delete_memory semantics. The signed audit log records when, by which program and which
+ * records; it takes no free text, because what is written there can never be erased. */
+function deleteStructuredMemory(memoryId, org, cfg) {
   requireSigner(cfg, org);
   const store = openStore(cfg, org);
   const slot = store.findById(memoryId);
@@ -1901,7 +1878,6 @@ function deleteStructuredMemory(memoryId, reason, org, cfg) {
   }
   for (const revision of revisions) {
     store.delete(revision);
-    appendAuditEntry(cfg, org, 'delete', revision, { source: 'delete-memory', sourceFile: reason || null });
   }
   store.flush();
   return { id: memoryId, deleted: true, deletedVersions: revisions.length };
@@ -2041,7 +2017,6 @@ async function mirrorHivemindDocumentLocally(documentId, sourceLabel, org, cfg) 
   let stored = 0;
   const insertOne = (text, vec) => {
     const slotId = store.insertLayered(text, vec, Date.now(), LAYER_EVIDENCE);
-    appendAuditEntry(cfg, org, 'insert', slotId, { source: 'ingest-evidence', sourceFile: sourceLabel });
     stored++;
   };
   // Prefer the user's OWN configured provider if they set one up (respect their explicit choice
@@ -2537,7 +2512,8 @@ module.exports = {
   selectOpenRouterModels, reasoningForModel, buildGroundedChatRequest, consumeOpenRouterSse, classifyChatFailure, chatWithOpenRouter, createPersonaSkill, selectPersonaSkill, clearPersonaSkill, activePersonaSkill,
   parseClaudeTranscript, SKILLS_DIR, LAYER_MEMORY, LAYER_EVIDENCE, LAYER_COGNITIVE, LAYER_SKILL,
   requireSigner, verifySlot, verifyStore, SIGN_KEYS_DIR,
-  appendAuditEntry, checkpointAudit, verifyAuditChain,
+  setAuditSource, auditSource, withAuditSource, auditVerify, auditList, auditCheckpoint,
+  anchorExport, anchorCheck, anchorAccept,
   hivemindConfigured, hivemindIngestDir, hivemindUploadFile, hivemindPollJob, formatHivemindProgress, attemptHivemindOAuth,
   hivemindFetchDocumentSegments, mirrorHivemindDocumentLocally, isInaccessibleHivemindDuplicate,
   DEFAULT_HIVEMIND_AUTH_URL, DEFAULT_HIVEMIND_API_URL,
