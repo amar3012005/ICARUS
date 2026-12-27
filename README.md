@@ -20,9 +20,9 @@ Every memory ICARUS writes is signed by default, on both managed and self-host d
 |:--|:--|:--|
 | Memory writes | ML-DSA-65 signature per memory, on by default | FIPS 204 (lattice) |
 | At rest | Store files, write log and backups sealed with AES-256-GCM-SIV | RFC 8452, 256-bit keys |
-| Transport | Hybrid X25519 + ML-KEM-768 key exchange | FIPS 203 (lattice KEM) |
+| Transport | [The server](SECURITY.md#the-server) speaks TLS 1.3 with the hybrid X25519MLKEM768 key exchange only; its certificate is classical | FIPS 203 (lattice KEM) |
 | Audit trail | Hash-chained, append-only, SLH-DSA-SHA2-256s checkpoints | FIPS 205 (hash-based) |
-| Verification | Public endpoints: `/api/security/pqc` · `/verify-memory` · `/audit-verify` | — |
+| Verification | `/api/security/pqc` is public; `/verify-memory` and `/audit-verify` need a token of the tenant | — |
 
 - **Keys.** Secret keys are stored only encrypted, never in the database.
 - **At rest.** No file of a store holds readable memory content ([what stays visible](SECURITY.md#encryption-at-rest)).
@@ -37,6 +37,8 @@ icarus key rewrap --key-source passphrase   # change the passphrase or key sourc
 icarus verify --org acme         # check records, audit log and rollback anchor
 icarus audit log --org acme      # who wrote what, when
 icarus anchor export --org acme --out acme-anchor.json   # keep it away from this machine
+icarus server token create --org acme                    # for someone who checks from outside
+icarus server start --cert cert.pem --key key.pem        # port 8443, this machine only unless --host
 ```
 
 Nothing can be saved or read before `icarus init`; keys are never made silently. The vault lives in

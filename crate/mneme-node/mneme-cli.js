@@ -1518,7 +1518,72 @@ async function cmdAnchor(flags, cfg) {
     const { write } = await callMemory('anchor_accept', { org }, cfg);
     return console.log(ok(`"${c.path(org)}" accepted as it is. The audit log records it as write ${write}.`));
   }
-  throw new Error('usage: icarus anchor <export [--out <file>]|accept [--yes]> --org <name>');
+  if (sub === 'push') {
+    const server = require('./server.js');
+    const anchor = await callOnDisk('anchor_export', { org }, cfg);
+    const answer = await server.witnessRequest(flags.server, { method: 'PUT', anchor, ...witnessAccess(flags) });
+    if (answer.status === 200) return console.log(ok(`the witness holds "${c.path(org)}" at write ${answer.body.epoch}.`));
+    console.log(err(`the witness refused this anchor: ${answer.body.error}.`));
+    process.exitCode = answer.status === 409 ? 3 : 1;
+    return;
+  }
+  if (sub === 'witness') {
+    const server = require('./server.js');
+    const answer = await server.witnessRequest(flags.server, witnessAccess(flags));
+    if (answer.status !== 200) {
+      console.log(err(`rollback not checked: the witness answered ${answer.body.error}.`));
+      process.exitCode = answer.status === 404 ? 5 : 1;
+      return;
+    }
+    const rollback = await callOnDisk('anchor_check', { org, anchor: JSON.stringify(answer.body) }, cfg);
+    process.exitCode = printRollback(org, rollback) || (rollback.status === 'matches' ? 0 : 5);
+    return;
+  }
+  throw new Error('usage: icarus anchor <export [--out <file>]|accept [--yes]|push --server <url>|witness --server <url>> --org <name>');
+}
+
+/** The token is read from the environment or a file, never from the command line, which other
+ * users of the machine can see. */
+function witnessAccess(flags) {
+  const token = flags['token-file'] ? fs.readFileSync(flags['token-file'], 'utf8').trim() : process.env.ICARUS_SERVER_TOKEN;
+  return { token, ca: flags.ca ? fs.readFileSync(flags.ca) : undefined };
+}
+
+const SERVER_USAGE = `usage: icarus server start --cert <file> --key <file> [--host 127.0.0.1] [--port 8443]
+       icarus server token create --org <name> [--role verify|witness] [--days 90] [--name <label>]
+       icarus server token list
+       icarus server token revoke <id>
+       icarus server anchor reset --org <name>`;
+
+async function cmdServer(flags, cfg) {
+  const server = require('./server.js');
+  const tokens = require('./server-tokens.js');
+  const [sub, action, id] = flags._;
+  if (sub === 'worker') return server.worker(); // started by the server itself
+  if (sub === 'start') {
+    await server.start(cfg, { cert: flags.cert, key: flags.key, host: flags.host, port: flags.port });
+    return;
+  }
+  if (sub === 'token' && action === 'create') {
+    const made = tokens.create(cfg, { org: flags.org, role: flags.role, days: flags.days, name: flags.name });
+    console.log(ok(`token ${made.id} for "${c.path(made.org)}" (${made.role}), valid until ${made.expires}. It is shown once:`));
+    return console.log(made.token);
+  }
+  if (sub === 'token' && action === 'list') {
+    const all = tokens.list();
+    if (!all.length) return console.log(c.dim('no tokens.'));
+    for (const t of all) console.log(`${t.id}  ${t.org}  ${t.role}  ${t.expired ? 'expired' : 'until'} ${t.expires}${t.name ? `  ${t.name}` : ''}`);
+    return;
+  }
+  if (sub === 'token' && action === 'revoke' && id) {
+    tokens.revoke(id);
+    return console.log(ok(`token ${id} revoked.`));
+  }
+  if (sub === 'anchor' && action === 'reset' && flags.org) {
+    server.resetWitness(flags.org);
+    return console.log(ok(`the witness forgot "${c.path(flags.org)}": it takes the next anchor shown.`));
+  }
+  throw new Error(SERVER_USAGE);
 }
 
 // `icarus hook session-end` — the automatic-skill-generation counterpart to `icarus skill save`,
@@ -1730,7 +1795,7 @@ async function main() {
       return;
     }
     // Only a command a person typed may ask for a passphrase.
-    keys.allowPrompt(process.stdin.isTTY && process.stderr.isTTY && !['mcp-serve', 'daemon', 'hook', 'mcp'].includes(cmd));
+    keys.allowPrompt(process.stdin.isTTY && process.stderr.isTTY && !['mcp-serve', 'daemon', 'hook', 'mcp'].includes(cmd) && !(cmd === 'server' && ['worker', 'start'].includes(rest[0])));
     switch (cmd) {
       case 'init': await cmdInit(flags, cfg); break;
       case 'key': cmdKey(flags, cfg); break;
@@ -1754,6 +1819,7 @@ async function main() {
         break;
       }
       case 'daemon': await cmdDaemon(flags, cfg); break;
+      case 'server': await cmdServer(flags, cfg); break;
       case 'backup': {
         const report = require('./cli-lib.js').backupMemoryShards(cfg);
         console.log(ok(`backed up ${report.copies.length} shard tree(s) → ${c.path(report.dest)}`));
@@ -1984,6 +2050,12 @@ async function main() {
                                         process reached over http://127.0.0.1:<port>.
   icarus daemon stop
   icarus daemon status
+  icarus server start --cert <f> --key <f>
+                                        let others check your stores over TLS 1.3 with a hybrid
+                                        post-quantum key exchange (X25519MLKEM768) and nothing else.
+                                        Needs a token: icarus server token create --org <name>
+  icarus anchor push|witness --server <url>
+                                        keep the rollback anchor on such a server, and check against it
   icarus backup                        copy repo + ~/.icarus/data shards into ~/.icarus/backups/<iso>
   icarus update                        self-update: download + verify the latest release binary,
                                         atomically replace the currently running one. Compiled-

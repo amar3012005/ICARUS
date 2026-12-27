@@ -8,6 +8,11 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
 
 ## Unreleased
 
+### Added
+- `icarus server`: lets someone outside the machine check a store over TLS 1.3 with the hybrid
+  X25519MLKEM768 key exchange only. Tokens are per tenant, expire and can be revoked. It also
+  keeps the rollback anchor as a witness (`icarus anchor push`, `icarus anchor witness`).
+
 ### Breaking
 - Building from source now needs **Rust 1.89+** (was 1.77+).
 - The Python wheel now needs **Python 3.9+** (`abi3-py39`, was 3.8), after the move to pyo3 0.30.

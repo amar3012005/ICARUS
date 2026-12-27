@@ -22,6 +22,8 @@
     "agent-guidance.js",
     "daemon.js",
     "daemon-client.js",
+    "server.js",
+    "server-tokens.js",
     "telemetry.js",
     "graph.js",
     "graph-native.js",

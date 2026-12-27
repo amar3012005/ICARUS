@@ -163,6 +163,45 @@ minute to derive a key from a passphrase. It passes NIST's ACVP signature-verifi
 the sets it uses, and the published vectors of RFC 8452 and RFC 9106 (in `verifier/testdata/` and
 its tests). That is a correctness test, not an audit or a validation.
 
+### The server
+
+`icarus server start --cert <file> --key <file>` lets someone who is not on the machine check a
+store. It runs from your own files with your own vault. It speaks TLS 1.3 with the hybrid key
+exchange X25519MLKEM768 and nothing else, using the OpenSSL that comes with Node (3.5 or newer),
+and it does not start where that is missing. There is no unencrypted mode. **Its certificate is an
+ordinary one (not post-quantum):** the key exchange protects recorded traffic against a future
+quantum computer, the certificate only says who answers today.
+
+| Path | Who | Answers |
+|:--|:--|:--|
+| `GET /health` | anyone | that it runs |
+| `GET /api/security/pqc` | anyone | the algorithms in use; no tenant, no secret |
+| `POST /verify-memory` `{"slot_id": 0}` | `verify` token | whether that record's signature holds |
+| `GET /audit-verify` | `verify` token | the whole check of the tenant: records, audit log, rollback |
+| `GET`, `PUT /api/security/anchor` | `witness` token | the newest rollback anchor shown to it |
+
+`/verify-memory` and `/audit-verify` also answer under `/api/security/`. No answer holds memory content.
+
+- **Tokens** come from `icarus server token create --org <name>`, are shown once, open one tenant
+  in one role and expire (90 days unless set, at most 365). Only a SHA-384 of the secret is kept,
+  and each entry is signed with the vault's root key, so editing the file gives nobody access.
+  `icarus server token revoke <id>` takes effect at the next request. **Putting back an older copy
+  of the token file brings a revoked token back:** protect the server's folder like the keys.
+- **Limits:** 10 refused tokens a minute per address, 240 requests per address and 60 per token.
+  They are held in memory and start again with the server. Behind a proxy every caller shares one
+  address.
+- **The server is not the only lock on the door.** It listens on this machine only unless you pass
+  `--host`. Before you open it to the internet, put a firewall in front of it.
+- **A check stops the local daemon** (it starts again at the next use), as `icarus verify` does,
+  so that the answer comes from what is on disk. A check made while another process writes answers
+  `store_in_use`.
+- **The witness** catches a store put back to an earlier state even when the local anchor went
+  back with it: `icarus anchor push --server https://… --org acme` after writing, `icarus anchor
+  witness` to check, with the token in `ICARUS_SERVER_TOKEN` or `--token-file`. It only protects
+  if it runs on another machine. It takes what a `witness` token sends, so keep that token where
+  the data is written and nowhere else. After a restore made on purpose, run `icarus server anchor
+  reset --org acme` on the server.
+
 ### NOT provided
 
 - **Protection of a bare `.amr` file.** The format itself is not encrypted; ICARUS encrypts the
