@@ -47,8 +47,8 @@ impl fmt::Display for Error {
             Self::Engine(e) => e.fmt(f),
             Self::NeedsMigration => write!(
                 f,
-                "{}: this store was written by an earlier ICARUS and has no signature ledger. \
-                 It can be read; it must be migrated before it can be written",
+                "{}: this store was written by an earlier ICARUS and is not migrated yet. It can \
+                 be read; before it can be written, run: icarus migrate",
                 self.code()
             ),
             Self::StoreTampered(m)

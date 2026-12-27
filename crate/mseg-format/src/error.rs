@@ -27,6 +27,8 @@ pub enum MsegError {
     TombstonedSlot(u32),
     /// `SlotId` does not exist in this segment.
     NoSuchSlot(u32),
+    /// A record of a signed store that carries no signature: held back from reading.
+    Unsigned(u32),
     /// `org_id` failed validation (SPEC §4.2) — bad chars or path traversal.
     InvalidOrgId(String),
     /// Another process holds the shard lock (SPEC §4.3).
@@ -57,6 +59,11 @@ impl fmt::Display for MsegError {
             }
             MsegError::TombstonedSlot(id) => write!(f, "slot {id} is tombstoned"),
             MsegError::NoSuchSlot(id) => write!(f, "no such slot {id}"),
+            MsegError::Unsigned(id) => write!(
+                f,
+                "slot {id} is not signed: it is held back until a person adopts it \
+                 (icarus migrate --adopt {id})"
+            ),
             MsegError::InvalidOrgId(s) => write!(f, "invalid org_id: {s:?}"),
             MsegError::ShardLocked => write!(f, "shard is locked by another process"),
             MsegError::Index(m) => write!(f, "hnsw index error: {m}"),
@@ -94,6 +101,7 @@ mod tests {
             MsegError::DimMismatch { segment: 8, got: 4 },
             MsegError::TombstonedSlot(7),
             MsegError::NoSuchSlot(9),
+            MsegError::Unsigned(3),
             MsegError::InvalidOrgId("../x".into()),
             MsegError::ShardLocked,
             MsegError::Index("usearch".into()),

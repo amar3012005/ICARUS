@@ -66,7 +66,7 @@ def encode(r: dict) -> dict:
         r["key_id"].encode("ascii"),
         u8(2 if tombstone else 1),
         u32(r["slot"]),
-        u8(1 if r["superseded"] else 0),
+        u8((1 if r["superseded"] else 0) | (2 if r["adopted"] else 0)),
         u64(int(r["entity_bitmap"])),
     ]
     message = b"icarus.record.v2" + b"".join(u32(len(f)) + f for f in fields)
@@ -98,6 +98,7 @@ INPUTS = [
         "kind": "record",
         "slot": 0,
         "superseded": False,
+        "adopted": False,
         "entity_bitmap": "0",
     },
     {
@@ -118,6 +119,7 @@ INPUTS = [
         "kind": "record",
         "slot": 41,
         "superseded": True,
+        "adopted": True,
         "entity_bitmap": "18446744073709551615",
     },
     {
@@ -138,6 +140,7 @@ INPUTS = [
         "kind": "tombstone",
         "slot": 2,
         "superseded": False,
+        "adopted": False,
         "entity_bitmap": "10",
     },
 ]

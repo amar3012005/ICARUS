@@ -20,6 +20,7 @@ mod fault;
 mod files;
 mod manifest;
 mod message;
+mod migrate;
 mod signer;
 
 use std::collections::{BTreeMap, HashMap};
@@ -38,6 +39,7 @@ pub use anchor::{Anchor, AnchorPlace, AnchorStatus};
 pub use error::{Error, Result};
 pub use manifest::{forget_anchor, AuditReport};
 pub use message::{edges_hash, text_hash, vector_hash, Record, TAG};
+pub use migrate::{Adopt, Migration};
 pub use signer::{EnvSigner, KeyLocation, RecordSigner};
 
 use audit::Op;
@@ -77,6 +79,7 @@ struct Change {
     id: [u8; 16],
     generation: u64,
     image: SlotImage,
+    adopted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +89,9 @@ pub enum SlotStatus {
         alg: Algorithm,
         generation: u64,
         deleted: bool,
+        /// Taken over from a 0.1.x store by [`SignedShard::migrate`] without proof of who
+        /// wrote it.
+        adopted: bool,
     },
     /// The store has no signature for it (only in a store not yet migrated, or if one was
     /// put there from outside).
@@ -99,6 +105,8 @@ pub struct Report {
     pub verified: u32,
     /// Deletions with a valid signed tombstone.
     pub deleted: u32,
+    /// How many of the verified records were adopted, not proven.
+    pub adopted: u32,
     pub unsigned: Vec<u32>,
     pub failures: Vec<(u32, String)>,
     pub store_error: Option<String>,
@@ -152,6 +160,8 @@ pub struct SignedShard {
     rollback: AnchorStatus,
     /// Set when a failed write left memory and disk apart; only reopening helps.
     broken: bool,
+    /// A migration from 0.1.x was started and not finished: only `migrate` writes.
+    migrating: bool,
 }
 
 impl Deref for SignedShard {
@@ -230,6 +240,7 @@ impl SignedShard {
             anchored,
             rollback: AnchorStatus::default(),
             broken: false,
+            migrating: false,
         };
         match this.load() {
             Ok(()) => {}
@@ -273,6 +284,7 @@ impl SignedShard {
         let has_ledger = self.path(files::LEDGER).exists();
         let has_wal = self.path(files::WAL).exists();
         let has_audit = self.path(files::AUDIT).exists();
+        self.migrating = self.path(files::MIGRATING).exists();
         match (has_ledger, has_wal) {
             // Nothing signed here: a new store, one whose creation was interrupted, or one of
             // an earlier ICARUS.
@@ -283,7 +295,9 @@ impl SignedShard {
                 }
                 return self.create();
             }
-            (false, false) if has_audit => {
+            // A migration that stopped while the ledger was being created leaves an audit log
+            // and no ledger; it is started again.
+            (false, false) if has_audit && !self.migrating => {
                 return Err(tampered(
                     "the signature ledger and the write log are missing",
                 ))
@@ -652,6 +666,7 @@ impl SignedShard {
             )));
         }
         match &self.state {
+            State::Ready if self.migrating => Err(Error::NeedsMigration),
             State::Ready => Ok(()),
             State::Legacy => Err(Error::NeedsMigration),
             State::Damaged(reason) => Err(tampered(format!("{reason}; nothing was written"))),
@@ -693,6 +708,7 @@ impl SignedShard {
                 slot: change.slot,
                 superseded: image.superseded,
                 entity_bitmap: image.entity_bitmap,
+                adopted: change.adopted,
             };
             let mut signature = signer.sign(&tenant, &record.encode())?;
             if signature.key_id != record.key_id {
@@ -906,6 +922,7 @@ impl SignedShard {
             id: random_id()?,
             generation: 1,
             image,
+            adopted: false,
         };
         self.commit(signer, Op::Insert, vec![change])?;
         Ok(slot)
@@ -939,6 +956,7 @@ impl SignedShard {
             id: entry.id,
             generation: entry.generation + 1,
             image,
+            adopted: entry.adopted,
         })
     }
 
@@ -994,6 +1012,7 @@ impl SignedShard {
             id: random_id()?,
             generation: 1,
             image,
+            adopted: false,
         };
         self.commit(signer, Op::Update, vec![next, previous])?;
         Ok(slot)
@@ -1009,9 +1028,9 @@ impl SignedShard {
         if !live && entry.is_none_or(|r| r.deleted) {
             return Ok(());
         }
-        let (id, generation) = match entry {
-            Some(r) if !r.deleted => (r.id, r.generation + 1),
-            _ => (random_id()?, 1),
+        let (id, generation, adopted) = match entry {
+            Some(r) if !r.deleted => (r.id, r.generation + 1, r.adopted),
+            _ => (random_id()?, 1, false),
         };
         self.commit(
             signer,
@@ -1021,6 +1040,7 @@ impl SignedShard {
                 id,
                 generation,
                 image,
+                adopted,
             }],
         )
     }
@@ -1051,12 +1071,26 @@ impl SignedShard {
 
     // --- reads that need `&mut` -------------------------------------------------------------
 
+    /// Read one record. One without a signature in a signed store is held back:
+    /// [`SignedShard::inspect`] shows it to a person who decides about it.
     pub fn get(&mut self, slot: u32) -> mseg::Result<Hit> {
+        let hit = self.shard.segment().get(slot)?;
+        if self.quarantines() && !self.entries.contains_key(&slot) {
+            return Err(mseg::MsegError::Unsigned(slot));
+        }
+        Ok(hit)
+    }
+
+    /// Read one record whether it is signed or not. Only for showing it to the person who
+    /// decides whether to adopt it: nothing read this way is to be treated as a memory.
+    pub fn inspect(&mut self, slot: u32) -> mseg::Result<Hit> {
         self.shard.segment().get(slot)
     }
 
     pub fn recall(&mut self, query: &[f32], filter: &Filter, k: usize) -> mseg::Result<Vec<Hit>> {
-        self.shard.segment().recall(query, filter, k)
+        let fetch = self.fetch(k);
+        let hits = self.shard.segment().recall(query, filter, fetch)?;
+        Ok(self.signed_only(hits, k))
     }
 
     pub fn recall_pq(
@@ -1065,7 +1099,9 @@ impl SignedShard {
         filter: &Filter,
         k: usize,
     ) -> mseg::Result<Vec<Hit>> {
-        self.shard.segment().recall_pq(query, filter, k)
+        let fetch = self.fetch(k);
+        let hits = self.shard.segment().recall_pq(query, filter, fetch)?;
+        Ok(self.signed_only(hits, k))
     }
 
     pub fn recall_with_hops(
@@ -1075,9 +1111,34 @@ impl SignedShard {
         k: usize,
         hops: u8,
     ) -> mseg::Result<Vec<Hit>> {
-        self.shard
+        let fetch = self.fetch(k);
+        let hits = self
+            .shard
             .segment()
-            .recall_with_hops(query, filter, k, hops)
+            .recall_with_hops(query, filter, fetch, hops)?;
+        Ok(self.signed_only(hits, k))
+    }
+
+    /// In a signed store a record without a signature (left out by a migration, or put there
+    /// from outside) is held back from recall and reading. A store of 0.1.x has none and reads as before.
+    fn quarantines(&self) -> bool {
+        self.state == State::Ready && !self.migrating
+    }
+
+    /// How many hits to ask the engine for, so that `k` remain after holding some back.
+    fn fetch(&self, k: usize) -> usize {
+        if !self.quarantines() || k == 0 {
+            return k;
+        }
+        k.saturating_add((self.slot_count() as usize).saturating_sub(self.entries.len()))
+    }
+
+    fn signed_only(&self, mut hits: Vec<Hit>, k: usize) -> Vec<Hit> {
+        if self.quarantines() {
+            hits.retain(|hit| self.entries.contains_key(&hit.slot_id));
+            hits.truncate(k);
+        }
+        hits
     }
 
     /// Build the search index. It is derived from the records and not signed.
@@ -1098,7 +1159,7 @@ impl SignedShard {
         let Some(entry) = self.entries.get(&slot) else {
             return if !in_store {
                 Err(Error::Engine(mseg::MsegError::NoSuchSlot(slot)))
-            } else if self.slot(slot as usize)?.is_tombstoned() && self.state != State::Legacy {
+            } else if self.slot(slot as usize)?.is_tombstoned() && !self.unmigrated() {
                 failed("deleted without a signed tombstone")
             } else {
                 Ok(SlotStatus::Unsigned)
@@ -1138,7 +1199,18 @@ impl SignedShard {
             alg: record.alg,
             generation: record.generation,
             deleted: record.deleted,
+            adopted: record.adopted,
         })
+    }
+
+    /// A store of 0.1.x that is not, or not completely, migrated.
+    fn unmigrated(&self) -> bool {
+        self.state == State::Legacy || self.migrating
+    }
+
+    /// True when a migration was started and did not finish.
+    pub fn is_migrating(&self) -> bool {
+        self.state != State::Legacy && self.migrating
     }
 
     /// True for a store written by 0.1.x: it has no signed ledger, so it opens for reading only.
@@ -1156,7 +1228,7 @@ impl SignedShard {
     /// Check every slot of the store against the ledger.
     pub fn verify_all(&mut self) -> Result<Report> {
         let mut report = Report {
-            legacy: self.state == State::Legacy,
+            legacy: self.unmigrated(),
             rollback: self.rollback.clone(),
             ..Report::default()
         };
@@ -1182,7 +1254,10 @@ impl SignedShard {
                         Some(other) => report
                             .failures
                             .push((slot, format!("carries the same record id as slot {other}"))),
-                        None => report.verified += 1,
+                        None => {
+                            report.verified += 1;
+                            report.adopted += u32::from(self.entries[&slot].record.adopted);
+                        }
                     }
                 }
                 SlotStatus::Unsigned => {

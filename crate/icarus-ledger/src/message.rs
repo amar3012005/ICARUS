@@ -13,6 +13,7 @@ pub const TAG: &[u8] = b"icarus.record.v2";
 const KIND_RECORD: u8 = 1;
 const KIND_TOMBSTONE: u8 = 2;
 const STATE_SUPERSEDED: u8 = 1;
+const STATE_ADOPTED: u8 = 2;
 
 pub type Hash = [u8; 48];
 
@@ -36,6 +37,9 @@ pub struct Record {
     pub slot: u32,
     pub superseded: bool,
     pub entity_bitmap: u64,
+    /// Taken over from a 0.1.x store without proof of who wrote it. Stays with every later
+    /// version of the record.
+    pub adopted: bool,
 }
 
 pub fn sha384(bytes: &[u8]) -> Hash {
@@ -91,7 +95,9 @@ impl Record {
             KIND_RECORD
         }]);
         field(&self.slot.to_le_bytes());
-        field(&[if self.superseded { STATE_SUPERSEDED } else { 0 }]);
+        let state = (u8::from(self.superseded) * STATE_SUPERSEDED)
+            | (u8::from(self.adopted) * STATE_ADOPTED);
+        field(&[state]);
         field(&self.entity_bitmap.to_le_bytes());
         out
     }
@@ -143,14 +149,12 @@ impl Record {
                 _ => return None,
             },
             slot,
-            superseded: match state {
-                0 => false,
-                STATE_SUPERSEDED => true,
-                _ => return None,
-            },
+            superseded: state & STATE_SUPERSEDED != 0,
             entity_bitmap,
+            adopted: state & STATE_ADOPTED != 0,
         };
-        // One record, one encoding: trailing bytes or an alias of the algorithm name fail here.
+        // One record, one encoding: trailing bytes, an unknown state bit or an alias of the
+        // algorithm name fail here.
         (record.encode() == bytes).then_some(record)
     }
 

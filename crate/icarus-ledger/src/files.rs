@@ -20,6 +20,8 @@ pub const LEDGER: &str = "shard.ledger";
 pub const LEDGER_NEW: &str = "shard.ledger.new";
 pub const WAL: &str = "shard.wal";
 pub const WAL_TMP: &str = "shard.wal.tmp";
+/// There while a store written by 0.1.x is being migrated.
+pub const MIGRATING: &str = "migration.pending";
 
 pub const AUDIT: &str = "audit.log";
 pub const AUDIT_NEW: &str = "audit.log.new";

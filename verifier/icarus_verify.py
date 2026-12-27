@@ -466,10 +466,11 @@ class Record:
         state = r.uint(1)
         self.entity_bitmap = r.uint(8)
         r.done()
-        if self.alg not in ML_DSA or kind not in (1, 2) or state not in (0, 1):
+        if self.alg not in ML_DSA or kind not in (1, 2) or state not in range(4):
             raise Tampered("a signed record holds a value ICARUS never writes")
         self.deleted = kind == 2
-        self.superseded = state == 1
+        self.superseded = bool(state & 1)
+        self.adopted = bool(state & 2)
 
     def touched(self):
         """What the audit entry of this write must say about it."""
@@ -515,7 +516,7 @@ class AuditEntry:
         self.key_id = r.text()
         changes = r.field()
         r.done()
-        if op not in range(1, 7) or source not in SOURCES or self.alg not in ML_DSA or len(changes) % 77:
+        if op not in range(1, 9) or source not in SOURCES or self.alg not in ML_DSA or len(changes) % 77:
             raise Tampered("an audit entry holds a value ICARUS never writes")
         self.changes = []
         for at in range(0, len(changes), 77):
@@ -801,6 +802,7 @@ class Chain:
 class Report:
     def __init__(self):
         self.verified = self.deleted = self.writes = self.checkpointed = self.pending = 0
+        self.adopted = 0
         self.unsigned = []
         self.failures = []
 
@@ -1043,6 +1045,7 @@ def check_slots(folder, tenant, vault, latest, overlay, report):
         else:
             ids[record.id] = slot
             report.verified += 1
+            report.adopted += record.adopted
 
 
 # --------------------------------------------------------------------------------------------
@@ -1113,6 +1116,11 @@ def run(args):
         f"{report.verified} verified, {report.deleted} signed deletions, "
         f"{len(report.unsigned)} unsigned, {len(report.failures)} failed."
     )
+    if report.adopted:
+        print(
+            f"{report.adopted} of the verified records were adopted from a 0.1.x store: they are "
+            "signed, but nothing proves who wrote them before that."
+        )
     print(f"audit log: {report.writes} writes, {report.checkpointed} under a signed checkpoint.")
     if report.pending:
         print(f"{report.pending} committed writes are still only in the write log (not closed cleanly).")

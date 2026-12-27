@@ -70,6 +70,7 @@ fn the_signed_bytes_match_the_published_vectors() {
             deleted: text(&v, "kind") == "tombstone",
             slot: number(&v, "slot") as u32,
             superseded: v["superseded"].as_bool().unwrap(),
+            adopted: v["adopted"].as_bool().unwrap(),
             entity_bitmap: wide(&v, "entity_bitmap"),
         };
         assert_eq!(hex(&record.text_hash), text(&v, "text_sha384"), "{name}");

@@ -489,7 +489,14 @@ impl SignedShard {
         }
         match &self.state {
             State::Ready => {}
-            State::Legacy => return Err(Error::NeedsMigration),
+            // There is no log to write the decision into yet: the anchor's claim is dropped,
+            // and migrating the store writes the first one.
+            State::Legacy => {
+                self.anchor.remove()?;
+                self.anchored = Ok(None);
+                self.judge_anchor();
+                return Ok(());
+            }
             State::Damaged(reason) => {
                 return Err(tampered(format!("{reason}; nothing was written")))
             }

@@ -138,12 +138,14 @@ impl MnemeStore {
                 alg,
                 generation,
                 deleted,
+                adopted,
             } => {
                 out.set_item("status", "verified")?;
                 out.set_item("key_id", key_id)?;
                 out.set_item("alg", alg.name())?;
                 out.set_item("generation", generation)?;
                 out.set_item("deleted", deleted)?;
+                out.set_item("adopted", adopted)?;
             }
             SlotStatus::Unsigned => out.set_item("status", "unsigned")?,
             SlotStatus::Failed(why) => {
@@ -163,6 +165,7 @@ impl MnemeStore {
         out.set_item("ok", report.ok())?;
         out.set_item("verified", report.verified)?;
         out.set_item("deleted", report.deleted)?;
+        out.set_item("adopted", report.adopted)?;
         out.set_item("unsigned", report.unsigned)?;
         out.set_item("failures", report.failures)?;
         out.set_item("store_error", report.store_error)?;

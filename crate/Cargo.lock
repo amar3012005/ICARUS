@@ -710,6 +710,7 @@ dependencies = [
 name = "icarus-ledger"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "getrandom 0.4.3",
  "icarus-crypto",
  "icarus-ledger",

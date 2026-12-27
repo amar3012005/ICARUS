@@ -843,7 +843,76 @@ pub struct SlotCheck {
     pub generation: Option<f64>,
     /// The slot holds a signed deletion.
     pub deleted: bool,
+    /// A person accepted this record at migration: its signature proves it has not changed
+    /// since then, not where it came from.
+    pub adopted: bool,
     pub reason: Option<String>,
+}
+
+/// Records a person accepts at migration although 0.1.x left no valid signature for them.
+#[napi(object)]
+pub struct AdoptChoice {
+    /// Every record that could not be proven.
+    pub all: Option<bool>,
+    /// Records whose 0.1.x signature holds for an earlier text of the record.
+    pub superseded: Option<bool>,
+    pub slots: Option<Vec<u32>>,
+}
+
+/// What a migration from 0.1.x signed, or would sign.
+#[napi(object)]
+pub struct MigrationReport {
+    /// Records whose 0.1.x signature verified.
+    pub verified: u32,
+    /// Deleted slots, given a signed deletion.
+    pub deleted: u32,
+    /// Slots signed by an earlier run.
+    pub already: u32,
+    /// Signed because the caller asked, marked as adopted.
+    pub adopted: Vec<u32>,
+    /// Without a 0.1.x signature: left unsigned and held back.
+    pub unsigned: Vec<u32>,
+    /// With a 0.1.x signature that does not verify: left unsigned and held back.
+    pub invalid: Vec<u32>,
+    /// Signed by 0.1.x with another text than they hold now: left unsigned and held back.
+    pub superseded: Vec<u32>,
+    pub unreadable: Vec<SlotFailure>,
+}
+
+impl From<icarus_ledger::Migration> for MigrationReport {
+    fn from(m: icarus_ledger::Migration) -> Self {
+        Self {
+            verified: m.verified,
+            deleted: m.deleted,
+            already: m.already,
+            adopted: m.adopted,
+            unsigned: m.unsigned,
+            invalid: m.invalid,
+            superseded: m.superseded,
+            unreadable: m
+                .unreadable
+                .into_iter()
+                .map(|(slot_id, reason)| SlotFailure { slot_id, reason })
+                .collect(),
+        }
+    }
+}
+
+fn migration_input(
+    old_keys: Option<Vec<Buffer>>,
+    adopt: Option<AdoptChoice>,
+) -> (Vec<Vec<u8>>, icarus_ledger::Adopt) {
+    let keys = old_keys
+        .unwrap_or_default()
+        .into_iter()
+        .map(|k| k.to_vec())
+        .collect();
+    let adopt = adopt.map_or_else(Default::default, |a| icarus_ledger::Adopt {
+        all: a.all.unwrap_or(false),
+        superseded: a.superseded.unwrap_or(false),
+        slots: a.slots.unwrap_or_default().into_iter().collect(),
+    });
+    (keys, adopt)
 }
 
 #[napi(object)]
@@ -858,6 +927,8 @@ pub struct StoreCheck {
     pub ok: bool,
     pub verified: u32,
     pub deleted: u32,
+    /// How many of the verified records were adopted at migration, not proven.
+    pub adopted: u32,
     pub unsigned: Vec<u32>,
     pub failures: Vec<SlotFailure>,
     pub store_error: Option<String>,
@@ -1030,6 +1101,7 @@ impl MnemeStore {
             alg: None,
             generation: None,
             deleted: false,
+            adopted: false,
             reason: None,
         };
         match self.shard.verify_slot(slot_id).map_err(reason)? {
@@ -1038,12 +1110,14 @@ impl MnemeStore {
                 alg,
                 generation,
                 deleted,
+                adopted,
             } => {
                 out.status = "verified".into();
                 out.key_id = Some(key_id);
                 out.alg = Some(alg.name().into());
                 out.generation = Some(generation as f64);
                 out.deleted = deleted;
+                out.adopted = adopted;
             }
             SlotStatus::Unsigned => out.status = "unsigned".into(),
             SlotStatus::Failed(why) => {
@@ -1058,6 +1132,52 @@ impl MnemeStore {
     #[napi]
     pub fn is_legacy(&self) -> bool {
         self.shard.is_legacy()
+    }
+
+    /// True when a migration was started and did not finish.
+    #[napi]
+    pub fn is_migrating(&self) -> bool {
+        self.shard.is_migrating()
+    }
+
+    /// What `migrate()` would sign. Nothing is written. `old_keys` are 0.1.x public keys
+    /// (the file `ml-dsa-pk`) beside the one the key vault holds.
+    #[napi]
+    pub fn plan_migration(
+        &mut self,
+        old_keys: Option<Vec<Buffer>>,
+        adopt: Option<AdoptChoice>,
+    ) -> Result<MigrationReport> {
+        let (keys, adopt) = migration_input(old_keys, adopt);
+        Ok(self.shard.plan_migration(&keys, &adopt).map_err(reason)?.into())
+    }
+
+    /// Sign what a store written by 0.1.x holds. An interrupted run is finished by the next.
+    /// Run it again to adopt records left out before.
+    #[napi]
+    pub fn migrate(
+        &mut self,
+        old_keys: Option<Vec<Buffer>>,
+        adopt: Option<AdoptChoice>,
+    ) -> Result<MigrationReport> {
+        let (keys, adopt) = migration_input(old_keys, adopt);
+        let report = self
+            .shard
+            .migrate(self.signer.as_mut(), &keys, &adopt)
+            .map_err(reason)?;
+        // What was held back a moment ago can be found by id now.
+        self.rebuild_id_index()?;
+        Ok(report.into())
+    }
+
+    /// The text of a record whether it is signed or not, to show a person who decides about
+    /// adopting it. Every other read holds unsigned records back.
+    #[napi]
+    pub fn inspect_slot(&mut self, slot_id: u32) -> Result<String> {
+        self.shard
+            .inspect(slot_id)
+            .map(|h| h.text)
+            .map_err(|e| Error::from_reason(e.to_string()))
     }
 
     /// Name the program that writes, for the audit log: one of `audit_sources()`.
@@ -1137,6 +1257,7 @@ impl MnemeStore {
             ok: report.ok(),
             verified: report.verified,
             deleted: report.deleted,
+            adopted: report.adopted,
             unsigned: report.unsigned,
             failures: report
                 .failures

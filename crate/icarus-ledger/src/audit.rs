@@ -35,6 +35,10 @@ pub enum Op {
     Delete = 5,
     /// Someone accepted the store as it is although an anchor had seen a later state.
     AnchorReset = 6,
+    /// Records of a 0.1.x store whose old signature verified, signed again.
+    Migrate = 7,
+    /// Records somebody took over although nothing proves who wrote them.
+    Adopt = 8,
 }
 
 impl Op {
@@ -46,6 +50,8 @@ impl Op {
             Self::Link => "link",
             Self::Delete => "delete",
             Self::AnchorReset => "anchor-reset",
+            Self::Migrate => "migrate",
+            Self::Adopt => "adopt",
         }
     }
 
@@ -57,6 +63,8 @@ impl Op {
             Self::Link,
             Self::Delete,
             Self::AnchorReset,
+            Self::Migrate,
+            Self::Adopt,
         ]
         .into_iter()
         .find(|&op| op as u8 == byte)
