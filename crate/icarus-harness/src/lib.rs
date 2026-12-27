@@ -6028,6 +6028,31 @@ fn display_local_memory_record(raw: &str) -> Option<String> {
     (!display.trim().is_empty()).then_some(display)
 }
 
+/// The key of the repository's own store, from the user's vault. Only what the environment
+/// offers is used (`ICARUS_PASSPHRASE`, `ICARUS_KEY_FILE`, the OS key store): a harness never
+/// asks, never creates a key, and reads nothing without one.
+fn local_data_key(
+    root: &Path,
+    org: &str,
+) -> std::result::Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    use icarus_crypto::vault::{self, Credentials, Vault};
+    let locked = |why: String| format!("the repo-local shard is encrypted: {why}");
+    let dir =
+        vault::default_dir().ok_or_else(|| locked("no home folder: set ICARUS_HOME".into()))?;
+    let mut apart_from = vec![root.join(".icarus/data")];
+    apart_from.extend(dir.parent().map(Path::to_path_buf));
+    let mut open = Vault::open(
+        &dir,
+        &Credentials::from_env(),
+        &apart_from,
+        vault::pin_from_env().as_deref(),
+    )
+    .map_err(|error| locked(error.to_string()))?;
+    open.existing_data_key(org)
+        .map_err(|error| locked(error.to_string()))?
+        .ok_or_else(|| locked(format!("the vault holds no key for `{org}`")))
+}
+
 /// Full-corpus, deterministic lexical retrieval over the repository-local AMR shard. This is a
 /// data-source adapter, not an LLM or JS-side heuristic: it reads only committed slots while a
 /// shared lock is held and uses the engine's native BM25 implementation for ranking.
@@ -6040,14 +6065,20 @@ fn local_memory_recall(
     let shard_dir = root.join(".icarus/data").join(&org);
     let shard_file = shard_dir.join("shard.amr");
     let lock_file = shard_dir.join("shard.lock");
-    if !shard_file.exists() || !lock_file.exists() {
+    let sealed = shard_dir.join("sealed").join("index").exists();
+    if !(sealed || shard_file.exists()) || !lock_file.exists() {
         return Err(format!(
             "repo-local AMR shard is not initialized for org `{org}`"
         ));
     }
     let _lock = SharedShardReadLock::acquire(&lock_file)?;
-    let records = mseg::read_live_texts_read_only(&shard_dir, "shard")
-        .map_err(|error| format!("cannot read repo-local AMR shard: {error}"))?;
+    let records = if sealed {
+        let key = local_data_key(root, &org)?;
+        mseg::read_live_texts_sealed(&shard_dir, "shard", &key, &org)
+    } else {
+        mseg::read_live_texts_read_only(&shard_dir, "shard")
+    }
+    .map_err(|error| format!("cannot read repo-local AMR shard: {error}"))?;
     let records: Vec<_> = records
         .into_iter()
         .filter_map(|record| {

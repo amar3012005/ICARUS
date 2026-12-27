@@ -10,7 +10,7 @@
 mod error;
 mod format;
 mod source;
-mod wrap;
+pub(crate) mod wrap;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -858,9 +858,24 @@ impl Vault {
         Ok(source)
     }
 
-    /// The tenant's data-encryption key, for encryption inside this process only.
+    /// The tenant's data-encryption key, for encryption inside this process only. Creates the
+    /// tenant's keys on first use: only for making a new store.
     pub fn data_key(&mut self, tenant: &str) -> Result<Zeroizing<Vec<u8>>> {
         self.ensure_tenant(tenant)?;
+        self.unwrap_data_key(tenant)
+    }
+
+    /// The data key of a tenant that already has keys, else `None`. Writes nothing: opening a
+    /// store must never make a key that could not be the one it was encrypted with.
+    pub fn existing_data_key(&mut self, tenant: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.refresh()?;
+        if !self.cache.bundle.tenants.contains_key(tenant) {
+            return Ok(None);
+        }
+        self.unwrap_data_key(tenant).map(Some)
+    }
+
+    fn unwrap_data_key(&self, tenant: &str) -> Result<Zeroizing<Vec<u8>>> {
         let label = Label {
             vault_id: &self.cache.bundle.vault_id,
             purpose: PURPOSE_DATA,

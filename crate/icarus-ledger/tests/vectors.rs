@@ -2,7 +2,7 @@
 //! computes on its own from the text of SPEC.md.
 
 use icarus_crypto::sig::Algorithm;
-use icarus_ledger::{edges_hash, text_hash, vector_hash, Record};
+use icarus_ledger::{content_hashes, Record};
 use serde_json::Value;
 
 fn hex(bytes: &[u8]) -> String {
@@ -35,7 +35,7 @@ where
 fn the_signed_bytes_match_the_published_vectors() {
     let vectors: Vec<Value> =
         serde_json::from_str(include_str!("../testdata/record-v2.json")).unwrap();
-    assert_eq!(vectors.len(), 3);
+    assert_eq!(vectors.len(), 4);
     for v in vectors {
         let name = text(&v, "name");
         let vector: Vec<f32> = v["vector"]
@@ -53,17 +53,30 @@ fn the_signed_bytes_match_the_published_vectors() {
                 (n(0) as u32, n(1) as u8, n(2) as u8)
             })
             .collect();
+        let hash_key: Option<[u8; 32]> = v["hash_key"]
+            .as_str()
+            .map(|key| unhex(key).try_into().unwrap());
+        let id: [u8; 16] = unhex(&text(&v, "id")).try_into().unwrap();
+        let [signed_text, signed_vector, signed_edges] = content_hashes(
+            hash_key.as_ref(),
+            &id,
+            number(&v, "generation"),
+            text(&v, "text").as_bytes(),
+            &vector,
+            &edges,
+        );
         let record = Record {
+            keyed: hash_key.is_some(),
             tenant: text(&v, "tenant"),
             store: unhex(&text(&v, "store")).try_into().unwrap(),
-            id: unhex(&text(&v, "id")).try_into().unwrap(),
+            id,
             generation: number(&v, "generation"),
             layer: number(&v, "layer") as u8,
             created_at: wide(&v, "created_at"),
             valid_from: wide(&v, "valid_from"),
-            text_hash: text_hash(text(&v, "text").as_bytes()),
-            vector_hash: vector_hash(&vector),
-            edges_hash: edges_hash(&edges),
+            text_hash: signed_text,
+            vector_hash: signed_vector,
+            edges_hash: signed_edges,
             epoch: number(&v, "epoch"),
             alg: Algorithm::parse_record(&text(&v, "alg")).unwrap(),
             key_id: text(&v, "key_id"),

@@ -1,9 +1,9 @@
 # mneme-python
 
 Python binding for [mneme](https://github.com/amar3012005/ICARUS) — a memory filesystem for AI
-agents: per-tenant mmap'd vector + temporal + graph store, plus native BM25 lexical search. Same
+agents: per-tenant vector + temporal + graph store, encrypted on disk, plus native BM25 lexical search. Same
 engine and on-disk format the Node binding (`singulance-amr`) wraps — one Rust core, two language
-bindings, identical behavior and identical `.amr` files. Not a reimplementation.
+bindings, identical behavior and identical store files. Not a reimplementation.
 
 ## Install
 
@@ -38,18 +38,19 @@ for h in hits:
     print(h.slot_id, h.score, h.text)
 ```
 
-### Signed writes
+### Encrypted and signed
 
-Every insert, edge and delete is signed with the tenant's ML-DSA-65 key before it is committed.
-Without the key nothing is written; reading needs no secret.
+A store is encrypted on disk (AES-256-GCM-SIV), and every insert, edge and delete is signed with
+the tenant's ML-DSA-65 key before it is committed. Both keys come from the vault, so without the
+vault's passphrase or key file nothing can be read or written.
 
 ```python
 store.verify_slot(slot_id)  # {"status": "verified", "key_id": ..., "alg": "ML-DSA-65", ...}
 store.verify_all()          # {"ok": True, "verified": 1, "unsigned": [], "failures": [], ...}
 ```
 
-A store written by 0.1.x has no signed ledger: it opens for reading, and writing is refused
-with `ICARUS_STORE_NEEDS_MIGRATION` until it is migrated.
+A store that is not encrypted, written by an earlier release, opens for reading, and writing is
+refused with `ICARUS_STORE_NEEDS_MIGRATION` until it is migrated (`icarus migrate store`).
 
 ### Native BM25 lexical search
 

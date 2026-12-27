@@ -692,6 +692,7 @@ version = "0.1.0"
 dependencies = [
  "fs2",
  "globset",
+ "icarus-crypto",
  "libc",
  "mneme-bm25",
  "mseg",
@@ -704,6 +705,7 @@ dependencies = [
  "tempfile",
  "time",
  "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -720,6 +722,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -980,6 +983,7 @@ name = "mseg"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "icarus-crypto",
  "libc",
  "memmap2",
  "mnsw-index",
@@ -990,6 +994,7 @@ dependencies = [
  "rayon",
  "tempfile",
  "zerocopy",
+ "zeroize",
 ]
 
 [[package]]

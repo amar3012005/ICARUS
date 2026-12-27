@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tests of the standalone verifier: NIST vectors, and stores made by the real engine.
+"""Tests of the standalone verifier: NIST and RFC vectors, and stores made by the real engine.
 
     python3 -I test_icarus_verify.py
 
 The store tests need Node and a built engine in ../crate/mneme-node; without them they are
-skipped, the NIST vectors are not. Set ICARUS_REQUIRE_ENGINE=1 to fail instead of skipping.
+skipped, the vectors are not. Set ICARUS_REQUIRE_ENGINE=1 to fail instead of skipping.
 """
 
 import contextlib
@@ -17,6 +17,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(os.path.dirname(HERE), "crate", "mneme-node")
@@ -41,6 +42,27 @@ class NistVectors(unittest.TestCase):
                 got = v.MlDsaKey(t["alg"], public).verify(message, context, signature)
             with self.subTest(alg=t["alg"], tc=t["tc"], reason=t["reason"]):
                 self.assertEqual(got, t["pass"])
+
+
+class DecryptionVectors(unittest.TestCase):
+    def test_aes_256_gcm_siv_matches_rfc_8452(self):
+        with open(os.path.join(HERE, "testdata", "rfc8452-aes256.json")) as f:
+            vectors = json.load(f)["vectors"]
+        self.assertGreaterEqual(len(vectors), 20)
+        for i, t in enumerate(vectors):
+            key, nonce, aad, plain, sealed = (
+                bytes.fromhex(t[k]) for k in ("key", "nonce", "aad", "plaintext", "ciphertext")
+            )
+            with self.subTest(i):
+                self.assertEqual(v.gcm_siv_open(key, nonce, sealed, aad), plain)
+                self.assertIsNone(v.gcm_siv_open(key, nonce, flip(sealed, 0), aad))
+                self.assertIsNone(v.gcm_siv_open(key, nonce, sealed, aad + b"x"))
+
+    def test_argon2id_matches_rfc_9106(self):
+        out = v.argon2id(
+            b"\x01" * 32, b"\x02" * 16, 32, 3, 4, 32, secret=b"\x03" * 8, data=b"\x04" * 12
+        )
+        self.assertEqual(out.hex(), "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
 
 
 def engine_built():
@@ -75,16 +97,66 @@ def flip(data, at, bit=1):
     return bytes(out)
 
 
-def journal(text_len, edge_len, moves):
-    """A compaction journal as ICARUS writes it: {slot: (text offset, edge offset)}."""
-    body = b"ICRSCMP1" + struct.pack("<QQI", text_len, edge_len, len(moves))
-    for slot, (text_ptr, edge_ptr) in sorted(moves.items()):
-        kinds = (text_ptr is not None) + 2 * (edge_ptr is not None)
-        body += struct.pack("<IBII", slot, kinds, text_ptr or 0, edge_ptr or 0)
-    value = 0xCBF29CE484222325
-    for byte in body:
-        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return body + value.to_bytes(8, "little")
+def gcm_siv_seal(key, nonce, plain, aad):
+    """AES-256-GCM-SIV encryption, which the verifier itself never needs."""
+    outer = v.Aes256(key)
+    halves = [outer.block(i.to_bytes(4, "little") + nonce)[:8] for i in range(6)]
+    auth, inner = halves[0] + halves[1], v.Aes256(b"".join(halves[2:]))
+    padded = lambda b: b + bytes(-len(b) % 16)
+    lengths = (8 * len(aad)).to_bytes(8, "little") + (8 * len(plain)).to_bytes(8, "little")
+    digest = bytearray(v.polyval(auth, padded(aad) + padded(plain) + lengths).to_bytes(16, "little"))
+    for i in range(12):
+        digest[i] ^= nonce[i]
+    digest[15] &= 0x7F
+    tag = inner.block(bytes(digest))
+    counter = int.from_bytes(tag[:4], "little")
+    rest = tag[4:15] + bytes((tag[15] | 0x80,))
+    stream = b"".join(
+        inner.block(((counter + i) & 0xFFFFFFFF).to_bytes(4, "little") + rest)
+        for i in range((len(plain) + 15) // 16)
+    )
+    return bytes(a ^ b for a, b in zip(plain, stream)) + tag
+
+
+def seal(key, context, plain):
+    """A sealed blob as ICARUS writes it, under the store key `key`."""
+    salt, nonce = os.urandom(32), os.urandom(12)
+    header = v.SEAL_MAGIC + b"\x01\x00\x01" + key.id + salt + nonce
+    blob_key = v.derive(key.root, salt, b"icarus.seal.v1")
+    aad = v.encode_parts(header, key.store, key.tenant, *context)
+    return header + gcm_siv_seal(blob_key, nonce, plain, aad)
+
+
+def run_verifier(argv, **secrets):
+    """(exit status, output), with no secret of the caller's environment and no terminal."""
+    env = {k: val for k, val in os.environ.items() if not k.startswith("ICARUS_")}
+    env.update(secrets)
+    out = io.StringIO()
+    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(v.sys, "stdin", io.StringIO()):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = v.main(argv)
+    return code, out.getvalue()
+
+
+def make_stores(work, *init, **secrets):
+    """Keys and stores made by the real engine in `work`. Returns the root fingerprint."""
+    env = {k: val for k, val in os.environ.items() if not k.startswith(("ICARUS_", "MNEME_"))}
+    env.update(
+        ICARUS_HOME=os.path.join(work, "home"),
+        ICARUS_ANCHOR_DIR=os.path.join(work, "anchors"),
+        NO_COLOR="1",
+        **secrets,
+    )
+
+    def node(*args):
+        done = subprocess.run(["node", *args], env=env, capture_output=True, text=True, timeout=600)
+        if done.returncode:
+            raise AssertionError(f"{args[0]}: {done.stdout}{done.stderr}")
+        return done.stdout
+
+    node(os.path.join(ENGINE, "mneme-cli.js"), "init", *init)
+    out = node(os.path.join(HERE, "make_test_store.mjs"), ENGINE, work)
+    return out.strip().splitlines()[-1]
 
 
 class Stores(unittest.TestCase):
@@ -97,25 +169,10 @@ class Stores(unittest.TestCase):
         cls.base = tempfile.mkdtemp(prefix="icarus-verify-")
         cls.work = os.path.join(cls.base, "work")
         os.makedirs(os.path.join(cls.work, "secret"))
-        env = {k: val for k, val in os.environ.items() if not k.startswith(("ICARUS_", "MNEME_"))}
-        env.update(
-            ICARUS_HOME=os.path.join(cls.work, "home"),
-            ICARUS_ANCHOR_DIR=os.path.join(cls.work, "anchors"),
-            NO_COLOR="1",
-        )
-
-        def node(*args):
-            done = subprocess.run(["node", *args], env=env, capture_output=True, text=True, timeout=600)
-            if done.returncode:
-                raise AssertionError(f"{args[0]}: {done.stdout}{done.stderr}")
-            return done.stdout
-
-        node(
-            os.path.join(ENGINE, "mneme-cli.js"), "init", "--key-source", "keyfile",
+        cls.root = make_stores(
+            cls.work, "--key-source", "keyfile",
             "--key-file", os.path.join(cls.work, "secret", "vault.key"),
         )
-        out = node(os.path.join(HERE, "make_test_store.mjs"), ENGINE, cls.work)
-        cls.root = out.strip().splitlines()[-1]
         cls.keys = os.path.join(cls.work, "home", "keys")
 
     @classmethod
@@ -142,16 +199,13 @@ class Stores(unittest.TestCase):
         with open(self.path(name), "wb") as f:
             f.write(data)
 
-    def verify(self, store=None, anchor="anchor.json", root=None, keys=None):
+    def verify(self, store=None, anchor="anchor.json", root=None, keys=None, extra=(), secrets=None):
         argv = [store or self.store, "--keys", keys or self.keys]
         if root != "":
             argv += ["--root", root or self.root]
         if anchor:
             argv += ["--anchor", os.path.join(self.work, anchor)]
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            code = v.main(argv)
-        return code, out.getvalue()
+        return run_verifier(argv + list(extra), **(secrets or {}))
 
     def expect(self, code, says=None, **kwargs):
         got, out = self.verify(**kwargs)
@@ -187,10 +241,23 @@ class Stores(unittest.TestCase):
         grouped = ":".join(self.root[i : i + 4] for i in range(0, 96, 4)).upper()
         self.expect(v.OK, root=grouped)
 
+    def files(self):
+        return sorted(
+            os.path.relpath(os.path.join(folder, name), self.store)
+            for folder, _, names in os.walk(self.store)
+            for name in names
+        )
+
     def test_the_store_is_not_written(self):
-        before = {n: self.read(n) for n in os.listdir(self.store)}
+        before = {n: self.read(n) for n in self.files()}
         self.expect(v.OK)
-        self.assertEqual(before, {n: self.read(n) for n in os.listdir(self.store)})
+        self.assertEqual(before, {n: self.read(n) for n in self.files()})
+
+    def test_no_file_holds_the_text(self):
+        for name in self.files():
+            data = self.read(name)
+            for marker in (b"Tuesday", b"Wednesday", b"newer key"):
+                self.assertNotIn(marker, data, name)
 
     # ---- rollback
 
@@ -237,108 +304,182 @@ class Stores(unittest.TestCase):
         os.remove(self.path("audit.log"))
         self.expect(v.TAMPERED, "audit log is missing")
 
+    def test_one_byte_anywhere_in_the_checkpoints(self):
+        whole = self.read("audit.checkpoints")
+        for at in (0, len(whole) // 3, len(whole) // 2, len(whole) - 40, len(whole) - 1):
+            with self.subTest(at=at):
+                self.write("audit.checkpoints", whole[:at] + bytes([whole[at] ^ 1]) + whole[at + 1 :])
+                code, out = self.verify()
+                self.assertEqual(code, v.TAMPERED, out)
+        self.write("audit.checkpoints", whole)
+
     def test_an_altered_checkpoint_signature(self):
         self.edit_log("audit.checkpoints", lambda b: b.__setitem__(0, flip(b[0], len(b[0]) - 9)))
         self.expect(v.TAMPERED, "not validly signed")
 
-    # ---- the stored content
+    # ---- the stored content, as someone with the data key but no signing key can change it
 
-    def stage_compaction(self):
-        """Leave the store as a compaction does at its commit point; return the moves."""
-        amr, txt, edg = self.read("shard.amr"), self.read("shard.txt"), self.read("shard.edg")
-        new_txt, new_edg, moves = b"", b"", {}
-        for i in range(struct.unpack_from("<I", amr, 12)[0]):
-            at = 4096 + 202 * i
-            flags = struct.unpack_from("<H", amr, at + 4)[0]
-            if flags & 0x01:
-                continue
-            text_ptr, packed = struct.unpack_from("<II", amr, at + 22)
-            moved = [None, None]
-            if packed:
-                moved[0] = len(new_txt)
-                new_txt += txt[text_ptr : text_ptr + packed]
-            if flags & 0x10:
-                start, count = struct.unpack_from("<II", amr, at + 170)
-                moved[1] = len(new_edg)
-                new_edg += edg[start : start + 8 * count]
-            moves[i] = tuple(moved)
-        self.assertLess(len(new_txt), len(txt), "the test store has nothing to reclaim")
-        self.assertTrue(any(e is not None for _, e in moves.values()), "no overflowing edges")
-        self.write("shard.txt.next", new_txt)
-        self.write("shard.edg.next", new_edg)
-        self.write("shard.compaction", journal(len(new_txt), len(new_edg), moves))
-        return moves
+    def store_key(self):
+        vault = v.Vault(self.keys, self.root)
+        data_key, why = v.data_key_of(vault, "acme", None)
+        self.assertIsNone(why)
+        index = self.read("sealed/index")
+        return v.StoreKey(data_key, index[8:24], "acme")
 
-    def move_slots(self, moves, slots):
-        amr = bytearray(self.read("shard.amr"))
-        for slot in slots:
-            text_ptr, edge_ptr = moves[slot]
-            if text_ptr is not None:
-                struct.pack_into("<I", amr, 4096 + 202 * slot + 22, text_ptr)
-            if edge_ptr is not None:
-                struct.pack_into("<I", amr, 4096 + 202 * slot + 170, edge_ptr)
-        self.write("shard.amr", bytes(amr))
+    def rewrite(self, region, change):
+        """Reseal one region after `change(bytearray)`, and the index with its new hashes."""
+        key = self.store_key()
+        index = self.read("sealed/index")
+        plain = key.open([b"index"], index[24:], "the index")
+        r = v.Reader(plain, "the index")
+        head = r.take(59)
+        regions = []
+        for _ in range(6):
+            length = r.number(8)
+            regions.append((length, [(r.number(8), r.take(48)) for _ in range(r.number(4))]))
+        length, chunks = regions[region]
+        self.assertEqual(len(chunks), 1, "the test store is small")
+        generation = chunks[0][0]
+        name = lambda g: f"sealed/{region}-{0:06}-{g:010}"
+        context = lambda g: [b"chunk", bytes((region,)), bytes(4), g.to_bytes(8, "little")]
+        content = bytearray(key.open(context(generation), self.read(name(generation)), "a chunk"))
+        change(content)
+        sealed = seal(key, context(generation + 1), bytes(content))
+        os.remove(self.path(name(generation)))
+        self.write(name(generation + 1), sealed)
+        regions[region] = (len(content), [(generation + 1, v.sha384(sealed))])
+        out = head
+        for length, chunks in regions:
+            out += struct.pack("<QI", length, len(chunks))
+            out += b"".join(struct.pack("<Q", g) + digest for g, digest in chunks)
+        self.write("sealed/index", index[:24] + seal(key, [b"index"], out))
 
-    def test_a_compaction_stopped_at_any_step_still_verifies(self):
-        moves = self.stage_compaction()
-        slots = sorted(moves)
-        for label, step in [
-            ("committed", lambda: None),
-            ("half the slots moved", lambda: self.move_slots(moves, slots[: len(slots) // 2])),
-            ("all slots moved", lambda: self.move_slots(moves, slots)),
-            ("text renamed", lambda: os.replace(self.path("shard.txt.next"), self.path("shard.txt"))),
-            ("edges renamed", lambda: os.replace(self.path("shard.edg.next"), self.path("shard.edg"))),
-        ]:
-            step()
-            with self.subTest(label):
-                code, out = self.verify()
-                self.assertEqual(code, 0, out)
+    def poke(self, region, at, bit=1):
+        def change(data):
+            data[at] ^= bit
 
-    def test_a_leftover_of_an_old_compaction_is_reported(self):
-        self.write("shard.txt.compact", b"half written")
-        self.expect(v.TAMPERED, "shard.txt.compact")
+        self.rewrite(region, change)
 
-    def test_a_damaged_compaction_journal_is_refused(self):
-        self.stage_compaction()
-        data = self.read("shard.compaction")
-        self.write("shard.compaction", flip(data, len(data) // 2))
-        code, out = self.verify()
-        self.assertEqual(code, 2, out)
+    SLOTS, VECTORS, TEXT = 0, 1, 2
 
     def test_altered_text(self):
-        data = self.read("shard.txt")
-        self.write("shard.txt", flip(data, data.rindex(b"Tuesday"), 0x20))
+        def change(data):
+            data[data.rindex(b"Tuesday")] ^= 0x20
+
+        self.rewrite(self.TEXT, change)
         self.expect(v.TAMPERED, "the text is not what was signed")
 
     def test_altered_vector(self):
-        self.write("shard.vec", flip(self.read("shard.vec"), 1))
+        self.poke(self.VECTORS, 1)
         self.expect(v.TAMPERED, "the vector is not what was signed")
 
     def flags(self, slot):
         return 4096 + 202 * slot + 4
 
     def test_a_deletion_nobody_signed(self):
-        self.write("shard.amr", flip(self.read("shard.amr"), self.flags(1)))
+        self.poke(self.SLOTS, self.flags(1))
         self.expect(v.TAMPERED, "slot 1: deleted without a signed tombstone")
 
     def test_a_deleted_record_put_back(self):
-        amr = self.read("shard.amr")
-        dead = [s for s in range(8) if amr[self.flags(s)] & 1]
-        self.assertTrue(dead, "the test store holds a tombstone")
-        self.write("shard.amr", flip(amr, self.flags(dead[0])))
+        def change(data):
+            dead = [s for s in range(8) if data[self.flags(s)] & 1]
+            self.assertTrue(dead, "the test store holds a tombstone")
+            data[self.flags(dead[0])] ^= 1
+
+        self.rewrite(self.SLOTS, change)
         self.expect(v.TAMPERED, "a deleted record reappeared")
 
     def test_altered_edges(self):
         # Slot 1 keeps one edge inline: target, type, weight.
-        at = 4096 + 202 * 1 + 170 + 5
-        self.write("shard.amr", flip(self.read("shard.amr"), at))
+        self.poke(self.SLOTS, 4096 + 202 * 1 + 170 + 5)
         self.expect(v.TAMPERED, "slot 1: the edges is not what was signed")
 
     def test_slots_cut_from_the_header(self):
-        amr = bytearray(self.read("shard.amr"))
-        amr[12:16] = amr[36:40] = (2).to_bytes(4, "little")
-        self.write("shard.amr", bytes(amr))
+        def change(data):
+            data[12:16] = data[36:40] = (2).to_bytes(4, "little")
+
+        self.rewrite(self.SLOTS, change)
         self.expect(v.TAMPERED, "removed from the store")
+
+    # ---- the stored content, as someone without the key can change it
+
+    def sealed_files(self):
+        return [n for n in self.files() if n.startswith("sealed" + os.sep)]
+
+    def test_one_changed_byte_in_any_sealed_file(self):
+        self.assertGreaterEqual(len(self.sealed_files()), 4)
+        for name in self.sealed_files():
+            whole = self.read(name)
+            for at in (0, 30, len(whole) // 2, len(whole) - 1):
+                with self.subTest(file=name, at=at):
+                    self.write(name, flip(whole, at))
+                    self.expect(v.TAMPERED)
+            self.write(name, whole)
+        self.expect(v.OK)
+
+    def test_a_removed_or_exchanged_file(self):
+        chunks = [n for n in self.sealed_files() if not n.endswith("index")]
+        first, second = self.read(chunks[0]), self.read(chunks[1])
+        self.write(chunks[0], second)
+        self.write(chunks[1], first)
+        self.expect(v.TAMPERED, "not what was written")
+        os.remove(self.path(chunks[0]))
+        self.expect(v.TAMPERED, "not what was written")
+        os.remove(self.path("sealed/index"))
+        self.expect(v.TAMPERED, "index of the encrypted store is missing")
+        shutil.rmtree(self.path("sealed"))
+        self.expect(v.TAMPERED, "encrypted content of the store is missing")
+
+    def test_older_data_under_newer_logs(self):
+        shutil.rmtree(self.path("sealed"))
+        shutil.copytree(os.path.join(self.work, "older", "acme", "sealed"), self.path("sealed"))
+        self.expect(v.TAMPERED, "not as new as its logs")
+
+    def test_a_readable_file_in_the_store(self):
+        for name in ("shard.txt", "signatures.jsonl"):
+            with self.subTest(name):
+                self.write(name, b"a memory in the open")
+                self.expect(v.TAMPERED, f"{name} is a readable file")
+                os.remove(self.path(name))
+
+    def test_what_a_stopped_flush_leaves_is_accepted(self):
+        self.write("sealed/index.new", b"half written")
+        self.write("sealed/2-000000-0000000999", b"never listed")
+        self.expect(v.OK)
+
+    def test_an_altered_sealed_write_log(self):
+        self.store = self.copy("open-copy/acme")
+        self.edit_log_after_header("shard.wal", lambda b: b.__setitem__(0, flip(b[0], len(b[0]) - 1)))
+        self.expect(v.TAMPERED, "the write log was altered or moved")
+
+    def edit_log_after_header(self, name, change):
+        data = self.read(name)
+        bodies, at = [], v.WAL_HEADER_LEN
+        while True:
+            kind, body, after = v.next_frame(data, at)
+            if kind != "frame":
+                break
+            bodies.append(body)
+            at = after
+        self.assertTrue(bodies, "the write log holds writes")
+        change(bodies)
+        self.write(name, data[: v.WAL_HEADER_LEN] + b"".join(map(frame, bodies)))
+
+    # ---- without the key
+
+    def test_without_the_key_the_content_is_never_verified(self):
+        missing = ["--key-file", os.path.join(self.tmp, "nothing")]
+        self.expect(v.UNREADABLE, extra=missing)
+        other = os.path.join(self.tmp, "other.key")
+        with open(other, "wb") as f:
+            f.write(os.urandom(32))
+        self.expect(v.UNREADABLE, "does not open this key vault", extra=["--key-file", other])
+
+    def test_the_key_file_can_be_elsewhere(self):
+        moved = os.path.join(self.tmp, "moved.key")
+        shutil.copy(os.path.join(self.work, "secret", "vault.key"), moved)
+        self.expect(v.OK, extra=["--key-file", moved])
+        self.expect(v.OK, secrets={"ICARUS_KEY_FILE": moved})
 
     # ---- keys, identity, damage
 
@@ -359,12 +500,10 @@ class Stores(unittest.TestCase):
         self.expect(v.UNREADABLE, store=os.path.join(self.tmp, "nothing"))
 
     def test_damaged_files_never_read_as_verified(self):
-        names = ["shard.amr", "shard.vec", "shard.txt", "shard.ledger", "shard.wal", "audit.log",
-                 "audit.checkpoints"]
+        names = self.sealed_files() + ["shard.ledger", "shard.wal", "audit.log", "audit.checkpoints"]
         for name in names:
             whole = self.read(name)
-            # The slot and vector files are allocated ahead: cut them inside the used part.
-            half = {"shard.amr": 4096 + 202 * 2, "shard.vec": 32 * 2}.get(name, len(whole) // 2)
+            half = len(whole) // 2
             for label, data in (
                 ("empty", b""),
                 ("noise", os.urandom(len(whole))),
@@ -373,13 +512,35 @@ class Stores(unittest.TestCase):
                 with self.subTest(file=name, damage=label):
                     self.write(name, data)
                     code, out = self.verify()
-                    # A checkpoint file cut at the end is an interrupted append, not an attack.
-                    if name == "audit.checkpoints" and label != "noise":
-                        self.assertIn(code, (v.OK, v.TAMPERED), out)
-                    else:
-                        self.assertEqual(code, v.TAMPERED, out)
+                    self.assertEqual(code, v.TAMPERED, out)
                     self.assertNotIn("Traceback", out)
             self.write(name, whole)
+
+
+class PassphraseStore(unittest.TestCase):
+    """A store whose key comes from a passphrase. Deriving it here takes about a minute."""
+
+    def test_the_passphrase_opens_the_content(self):
+        if not engine_built():
+            if os.environ.get("ICARUS_REQUIRE_ENGINE") == "1":
+                raise AssertionError("the engine is not built")
+            raise unittest.SkipTest("Node or the built engine is missing")
+        phrase = "a passphrase for the tests only"
+        with tempfile.TemporaryDirectory(prefix="icarus-verify-") as work:
+            root = make_stores(work, "--key-source", "passphrase", ICARUS_PASSPHRASE=phrase)
+            argv = [
+                os.path.join(work, "home", "data", "acme"),
+                "--keys", os.path.join(work, "home", "keys"),
+                "--root", root,
+                "--anchor", os.path.join(work, "anchor.json"),
+            ]
+            code, out = run_verifier(argv)
+            self.assertEqual(code, v.UNREADABLE, out)
+            self.assertIn("CONTENT NOT CHECKED", out)
+            self.assertIn("its content was NOT verified", out)
+            code, out = run_verifier(argv, ICARUS_PASSPHRASE=phrase)
+            self.assertEqual(code, v.OK, out)
+            self.assertIn("0 unsigned, 0 failed", out)
 
 
 if __name__ == "__main__":

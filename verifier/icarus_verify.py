@@ -2,26 +2,37 @@
 """Check an ICARUS store without ICARUS: Python's standard library only, read only.
 
     python3 -I icarus_verify.py STORE_DIR --keys KEYS_DIR --root FINGERPRINT [--anchor FILE]
+                                [--key-file FILE]
 
 STORE_DIR   the folder of one tenant, <data folder>/<org>
-KEYS_DIR    the folder that holds vault.json (only its public part is read; no passphrase)
+KEYS_DIR    the folder that holds vault.json
 FINGERPRINT the root fingerprint you noted when the store was set up (`icarus key show`).
             Without it a replaced vault and a replaced store would verify, so it is required.
 FILE        an anchor exported earlier with `icarus anchor export` and kept elsewhere.
             Without it a whole older copy of the store cannot be told from the current one.
 
-Exit status: 0 verified and not older than the anchor, 1 cannot be read, 2 altered or damaged,
+A store is encrypted, so checking its content needs the vault's key: the key file the vault
+names (or --key-file), or the passphrase, from ICARUS_PASSPHRASE or asked for; deriving the key
+from a passphrase takes about a minute here. Without the key, the signatures and the audit log
+are still checked, the content is not, and the exit status is never 0. A key held by the
+operating system's key store cannot be read by this program. Nothing decrypted is written out.
+
+Exit status: 0 verified and not older than the anchor, 1 cannot be read or content not checked,
+2 altered or damaged,
 3 rolled back to an earlier state, 4 wrong or missing root fingerprint, 5 verified but rollback
 not checked.
 
 Run it on a store nobody is writing to, or on a copy. The signature code below is written from
-FIPS 204 (ML-DSA) and FIPS 205 (SLH-DSA) and shares nothing with the Rust implementation. It is
-for verification only, has had no third-party review, and is not a validated module.
+FIPS 204 (ML-DSA) and FIPS 205 (SLH-DSA), the decryption code from FIPS 197, RFC 8452 and
+RFC 9106; none of it shares anything with the Rust implementation. It is for verification only,
+is not constant-time, has had no third-party review, and is not a validated module.
 """
 
 import argparse
 import base64
+import getpass
 import hashlib
+import hmac
 import json
 import os
 import struct
@@ -425,18 +436,17 @@ WAL_HEADER_LEN = 44
 
 
 def wal_header(data):
-    """(ledger length, audit length, epoch) or None."""
-    if len(data) < WAL_HEADER_LEN or data[:8] != b"ICWAL003" or data[8:10] != b"\x01\x00":
+    """(ledger length, audit length, epoch) or None. ICWAL004 is the log of an encrypted store."""
+    if len(data) < WAL_HEADER_LEN or data[:8] != b"ICWAL004" or data[8:10] != b"\x01\x00":
         return None
     if sha384(data[:36])[:8] != data[36:44]:
         return None
     return struct.unpack_from("<QQQ", data, 12)
 
 
-def edges_hash(edges):
-    return sha384(
-        len(edges).to_bytes(4, "little")
-        + b"".join(target.to_bytes(4, "little") + bytes((kind, weight)) for target, kind, weight in edges)
+def edge_bytes(edges):
+    return len(edges).to_bytes(4, "little") + b"".join(
+        target.to_bytes(4, "little") + bytes((kind, weight)) for target, kind, weight in edges
     )
 
 
@@ -466,18 +476,27 @@ class Record:
         state = r.uint(1)
         self.entity_bitmap = r.uint(8)
         r.done()
-        if self.alg not in ML_DSA or kind not in (1, 2) or state not in range(4):
+        if self.alg not in ML_DSA or kind not in (1, 2) or state not in range(8):
             raise Tampered("a signed record holds a value ICARUS never writes")
         self.deleted = kind == 2
         self.superseded = bool(state & 1)
         self.adopted = bool(state & 2)
+        self.keyed = bool(state & 4)
 
     def touched(self):
         """What the audit entry of this write must say about it."""
         return (self.slot, self.id, self.generation, self.deleted, sha384(self.raw))
 
-    def mismatch(self, image):
-        """The first thing about `image` that is not what was signed."""
+    def mismatch(self, image, hash_key):
+        """The first thing about `image` that is not what was signed. `hash_key` is that of the
+        encrypted store: its content hashes are HMAC-SHA-384, so that they confirm no guess."""
+        if not self.keyed:
+            return "kind of content hashes"
+
+        def commit(what, data):
+            message = what + self.id + self.generation.to_bytes(8, "little") + data
+            return hmac.new(hash_key, message, hashlib.sha384).digest()
+
         for name, signed, found in (
             ("deletion state", self.deleted, image.deleted),
             ("superseded state", self.superseded, image.superseded),
@@ -488,11 +507,11 @@ class Record:
         ):
             if signed != found:
                 return name
-        if self.text_hash != sha384(image.text):
+        if self.text_hash != commit(b"text", image.text):
             return "text"
-        if self.vector_hash != sha384(image.vector):
+        if self.vector_hash != commit(b"vector", image.vector):
             return "vector"
-        if self.edges_hash != edges_hash(image.edges):
+        if self.edges_hash != commit(b"edges", edge_bytes(image.edges)):
             return "edges"
         return None
 
@@ -587,35 +606,20 @@ class Image:
 
 
 class Segment:
-    """The slot files of a store: shard.amr, .vec, .txt and .edg.
+    """The slots, vectors, text and edges of a store, as decrypted."""
 
-    A compaction that was stopped after its commit point left its journal, shard.compaction.
-    It is applied here in memory, as ICARUS does on disk when it next opens the store.
-    """
-
-    def __init__(self, folder):
-        self.amr = read_file(os.path.join(folder, "shard.amr"))
-        self.vec = read_file(os.path.join(folder, "shard.vec"))
-        journal = read_file(os.path.join(folder, "shard.compaction"), missing=b"")
-        self.moved = compaction_moves(journal) if journal else {}
-
-        def region(name):
-            # With a journal, the new file is the one to read until it has been renamed.
-            after = os.path.join(folder, f"shard.{name}.next")
-            return after if journal and os.path.exists(after) else os.path.join(folder, f"shard.{name}")
-
-        self.txt = read_file(region("txt"))
-        self.edg = read_file(region("edg"), missing=b"")
+    def __init__(self, content):
+        self.amr, self.vec, self.txt, self.edg = content.regions[:4]
         if len(self.amr) < 4096 or self.amr[:6] != b"AMR\x00\x00\x00":
-            raise Tampered("shard.amr is not a slot file")
+            raise Tampered("the slot array is not one ICARUS writes")
         version = int.from_bytes(self.amr[6:8], "little")
         self.dim, count = struct.unpack_from("<II", self.amr, 8)
         committed = int.from_bytes(self.amr[36:40], "little")
-        if version > 1 or not 0 < self.dim <= 65536:
-            raise Tampered("the header of shard.amr was altered")
+        if version > 1 or not 0 < self.dim <= 65536 or self.dim != content.dim:
+            raise Tampered("the header of the slot array is wrong")
         held = min((len(self.amr) - 4096) // 202, len(self.vec) // (4 * self.dim))
         if (count if version == 0 else max(count, committed)) > held:
-            raise Tampered(f"shard.amr claims more slots than the files hold ({held})")
+            raise Tampered(f"the slot array claims more slots than the store holds ({held})")
         # Slots appended after the last flush are dropped, as ICARUS does when it opens.
         self.count = min(count, committed) if version else count
 
@@ -630,8 +634,6 @@ class Segment:
         )
         if image.deleted:
             return image
-        new_ptr, new_edges = self.moved.get(i, (None, None))
-        ptr = ptr if new_ptr is None else new_ptr
         if raw > MAX_TEXT or packed > 2 * MAX_TEXT:
             raise ValueError("impossible length")
         if packed:
@@ -642,7 +644,6 @@ class Segment:
         adjacency = slot[170:202]
         if flags & 0x10:
             start, count = struct.unpack_from("<II", adjacency, 0)
-            start = start if new_edges is None else new_edges
             if start + 8 * count > len(self.edg):
                 raise ValueError("edges outside the edge file")
             image.edges = [struct.unpack_from("<IBB", self.edg, start + 8 * n) for n in range(count)]
@@ -650,26 +651,6 @@ class Segment:
             inline = (struct.unpack_from("<IBB", adjacency, 8 * n) for n in range(4))
             image.edges = [e for e in inline if e[0] != NO_TARGET and e[1] != 0]
         return image
-
-
-def compaction_moves(journal):
-    """The new text and edge offsets per slot, from the journal of a compaction."""
-    body, checksum = journal[:-8], journal[-8:]
-    value = 0xCBF29CE484222325
-    for byte in body:
-        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-    if (
-        len(body) < 28
-        or body[:8] != b"ICRSCMP1"
-        or value.to_bytes(8, "little") != checksum
-        or len(body) != 28 + 13 * int.from_bytes(body[24:28], "little")
-    ):
-        raise Tampered("the compaction journal shard.compaction is damaged")
-    moves = {}
-    for at in range(28, len(body), 13):
-        slot, kinds, text_ptr, edge_ptr = struct.unpack_from("<IBII", body, at)
-        moves[slot] = (text_ptr if kinds & 1 else None, edge_ptr if kinds & 2 else None)
-    return moves
 
 
 def read_file(path, missing=None):
@@ -727,6 +708,7 @@ class Vault:
         if not slh_verify(root, text.encode(), CTX_BUNDLE, signature):
             raise Tampered("the public key bundle does not match its root signature")
         self.bundle = bundle
+        self.secrets = outer.get("secrets")
         self.generation = bundle["generation"]
         self.cache = {}
         for tenant, entry in bundle["tenants"].items():
@@ -767,6 +749,371 @@ class Vault:
 
 
 # --------------------------------------------------------------------------------------------
+# What opens an encrypted store: Argon2id (RFC 9106), HKDF-SHA-384 (RFC 5869) and
+# AES-256-GCM-SIV (RFC 8452). The standard library has none of the first or the last, so they
+# are written out here. This program only reads: it opens, and never encrypts anything.
+
+
+def derive(ikm, salt, info):
+    """HKDF-SHA-384, 32 bytes."""
+    prk = hmac.new(salt, ikm, hashlib.sha384).digest()
+    return hmac.new(prk, info + b"\x01", hashlib.sha384).digest()[:32]
+
+
+def _aes_tables():
+    exp, log, x = [0] * 255, [0] * 256, 1
+    for i in range(255):
+        exp[i], log[x] = x, i
+        x ^= (x << 1) ^ (0x11B if x & 0x80 else 0)
+    sbox = []
+    for value in range(256):
+        inverse = exp[(255 - log[value]) % 255] if value else 0
+        out = 0x63
+        for shift in range(5):
+            out ^= (inverse << shift | inverse >> (8 - shift)) & 0xFF
+        sbox.append(out)
+    first = []
+    for s in sbox:
+        twice = (s << 1 ^ (0x11B if s & 0x80 else 0)) & 0xFF
+        first.append(twice << 24 | s << 16 | s << 8 | (twice ^ s))
+    turned = [[(w >> r | w << (32 - r)) & 0xFFFFFFFF for w in first] for r in (8, 16, 24)]
+    return sbox, first, turned[0], turned[1], turned[2]
+
+
+SBOX, TE0, TE1, TE2, TE3 = _aes_tables()
+
+
+class Aes256:
+    """The forward direction of AES-256 (FIPS 197), which is all that GCM-SIV needs."""
+
+    def __init__(self, key):
+        w = list(struct.unpack(">8I", key))
+        rcon = 1
+        for i in range(8, 60):
+            t = w[i - 1]
+            if i % 8 == 0:
+                t = (t << 8 | t >> 24) & 0xFFFFFFFF
+            if i % 4 == 0:
+                t = SBOX[t >> 24] << 24 | SBOX[t >> 16 & 255] << 16 | SBOX[t >> 8 & 255] << 8 | SBOX[t & 255]
+            if i % 8 == 0:
+                t ^= rcon << 24
+                rcon <<= 1
+            w.append(w[i - 8] ^ t)
+        self.keys = w
+
+    def block(self, data):
+        k = self.keys
+        te0, te1, te2, te3, box = TE0, TE1, TE2, TE3, SBOX
+        a, b, c, d = struct.unpack(">4I", data)
+        a, b, c, d = a ^ k[0], b ^ k[1], c ^ k[2], d ^ k[3]
+        for i in range(4, 56, 4):
+            a, b, c, d = (
+                te0[a >> 24] ^ te1[b >> 16 & 255] ^ te2[c >> 8 & 255] ^ te3[d & 255] ^ k[i],
+                te0[b >> 24] ^ te1[c >> 16 & 255] ^ te2[d >> 8 & 255] ^ te3[a & 255] ^ k[i + 1],
+                te0[c >> 24] ^ te1[d >> 16 & 255] ^ te2[a >> 8 & 255] ^ te3[b & 255] ^ k[i + 2],
+                te0[d >> 24] ^ te1[a >> 16 & 255] ^ te2[b >> 8 & 255] ^ te3[c & 255] ^ k[i + 3],
+            )
+        return struct.pack(
+            ">4I",
+            (box[a >> 24] << 24 | box[b >> 16 & 255] << 16 | box[c >> 8 & 255] << 8 | box[d & 255]) ^ k[56],
+            (box[b >> 24] << 24 | box[c >> 16 & 255] << 16 | box[d >> 8 & 255] << 8 | box[a & 255]) ^ k[57],
+            (box[c >> 24] << 24 | box[d >> 16 & 255] << 16 | box[a >> 8 & 255] << 8 | box[b & 255]) ^ k[58],
+            (box[d >> 24] << 24 | box[a >> 16 & 255] << 16 | box[b >> 8 & 255] << 8 | box[c & 255]) ^ k[59],
+        )
+
+
+POLY = 1 << 128 | 1 << 127 | 1 << 126 | 1 << 121 | 1
+
+
+def polyval(key, data):
+    """POLYVAL (RFC 8452) of whole 16-byte blocks, as an integer."""
+    base = int.from_bytes(key, "little")
+    for _ in range(128):  # times x^-128, once, so that each block is one plain product
+        base = (base ^ POLY) >> 1 if base & 1 else base >> 1
+    tables = []
+    for _ in range(16):
+        table = [0]
+        for _ in range(8):
+            table += [v ^ base for v in table]
+            base <<= 1
+            if base >> 128:
+                base ^= POLY
+        tables.append(table)
+    state = 0
+    for at in range(0, len(data), 16):
+        mixed = (state ^ int.from_bytes(data[at : at + 16], "little")).to_bytes(16, "little")
+        state = 0
+        for table, byte in zip(tables, mixed):
+            state ^= table[byte]
+    return state
+
+
+def gcm_siv_open(key, nonce, sealed, aad):
+    """The plaintext of ciphertext followed by its tag, or None if it is not authentic."""
+    if len(sealed) < 16:
+        return None
+    outer = Aes256(key)
+    halves = [outer.block(i.to_bytes(4, "little") + nonce)[:8] for i in range(6)]
+    auth, inner = halves[0] + halves[1], Aes256(b"".join(halves[2:]))
+    text, tag = sealed[:-16], sealed[-16:]
+    counter = int.from_bytes(tag[:4], "little")
+    rest = tag[4:15] + bytes((tag[15] | 0x80,))
+    stream = b"".join(
+        inner.block(((counter + i) & 0xFFFFFFFF).to_bytes(4, "little") + rest)
+        for i in range((len(text) + 15) // 16)
+    )[: len(text)]
+    plain = (int.from_bytes(text, "little") ^ int.from_bytes(stream, "little")).to_bytes(len(text), "little")
+    padded = lambda b: b + bytes(-len(b) % 16)
+    lengths = (8 * len(aad)).to_bytes(8, "little") + (8 * len(plain)).to_bytes(8, "little")
+    digest = bytearray(polyval(auth, padded(aad) + padded(plain) + lengths).to_bytes(16, "little"))
+    for i in range(12):
+        digest[i] ^= nonce[i]
+    digest[15] &= 0x7F
+    return plain if hmac.compare_digest(inner.block(bytes(digest)), tag) else None
+
+
+def _blake(size, data):
+    """The variable-length hash H' of RFC 9106."""
+    data = size.to_bytes(4, "little") + data
+    if size <= 64:
+        return hashlib.blake2b(data, digest_size=size).digest()
+    part = hashlib.blake2b(data).digest()
+    out = [part[:32]]
+    left = size - 32
+    while left > 64:
+        part = hashlib.blake2b(part).digest()
+        out.append(part[:32])
+        left -= 32
+    out.append(hashlib.blake2b(part, digest_size=left).digest())
+    return b"".join(out)
+
+
+def _permute(v, i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15):
+    mask = 0xFFFFFFFFFFFFFFFF
+    low = 0xFFFFFFFF
+    for a, b, c, d in (
+        (i0, i4, i8, i12), (i1, i5, i9, i13), (i2, i6, i10, i14), (i3, i7, i11, i15),
+        (i0, i5, i10, i15), (i1, i6, i11, i12), (i2, i7, i8, i13), (i3, i4, i9, i14),
+    ):
+        va, vb, vc, vd = v[a], v[b], v[c], v[d]
+        va = (va + vb + 2 * (va & low) * (vb & low)) & mask
+        vd ^= va
+        vd = vd >> 32 | (vd << 32) & mask
+        vc = (vc + vd + 2 * (vc & low) * (vd & low)) & mask
+        vb ^= vc
+        vb = vb >> 24 | (vb << 40) & mask
+        va = (va + vb + 2 * (va & low) * (vb & low)) & mask
+        vd ^= va
+        vd = vd >> 16 | (vd << 48) & mask
+        vc = (vc + vd + 2 * (vc & low) * (vd & low)) & mask
+        vb ^= vc
+        vb = vb >> 63 | (vb << 1) & mask
+        v[a], v[b], v[c], v[d] = va, vb, vc, vd
+
+
+BLOCK = struct.Struct("<128Q")
+
+
+def _compress(x, y, onto=None):
+    """G of RFC 9106 on 1024-byte blocks; `onto` is what a later pass XORs into."""
+    mixed = int.from_bytes(x, "little") ^ int.from_bytes(y, "little")
+    v = list(BLOCK.unpack(mixed.to_bytes(1024, "little")))
+    for row in range(0, 128, 16):
+        _permute(v, *range(row, row + 16))
+    for column in range(0, 16, 2):
+        _permute(v, *(column + 16 * row + half for row in range(8) for half in (0, 1)))
+    out = mixed ^ int.from_bytes(BLOCK.pack(*v), "little")
+    if onto is not None:
+        out ^= int.from_bytes(onto, "little")
+    return out.to_bytes(1024, "little")
+
+
+def argon2id(password, salt, m_kib, t, p, length=32, secret=b"", data=b""):
+    le = lambda n: n.to_bytes(4, "little")
+    start = hashlib.blake2b(
+        b"".join(map(le, (p, length, m_kib, t, 0x13, 2)))
+        + b"".join(le(len(x)) + x for x in (password, salt, secret, data))
+    ).digest()
+    total = 4 * p * (m_kib // (4 * p))
+    width, segment = total // p, total // (4 * p)
+    lanes = [
+        [_blake(1024, start + le(i) + le(lane)) for i in range(2)] + [None] * (width - 2)
+        for lane in range(p)
+    ]
+    zero = bytes(1024)
+    for turn in range(t):
+        for part in range(4):
+            for lane in range(p):
+                independent = turn == 0 and part < 2
+                addresses, made = None, 0
+
+                def more():
+                    nonlocal made
+                    made += 1
+                    head = (turn, lane, part, total, t, 2, made)
+                    block = b"".join(n.to_bytes(8, "little") for n in head) + bytes(968)
+                    return BLOCK.unpack(_compress(zero, _compress(zero, block)))
+
+                first = 2 if turn == 0 and part == 0 else 0
+                if independent and first:
+                    addresses = more()
+                for index in range(first, segment):
+                    at = part * segment + index
+                    before = lanes[lane][(at - 1) % width]
+                    if independent:
+                        if index % 128 == 0:
+                            addresses = more()
+                        word = addresses[index % 128]
+                    else:
+                        word = int.from_bytes(before[:8], "little")
+                    j1, j2 = word & 0xFFFFFFFF, word >> 32
+                    other = lane if turn == 0 and part == 0 else j2 % p
+                    done = part * segment if turn == 0 else width - segment
+                    if other == lane:
+                        area = done + index - 1
+                    else:
+                        area = done - (index == 0)
+                    back = (area * (j1 * j1 >> 32)) >> 32
+                    begin = 0 if turn == 0 or part == 3 else (part + 1) * segment
+                    pick = (begin + area - 1 - back) % width
+                    lanes[lane][at] = _compress(before, lanes[other][pick], lanes[lane][at] if turn else None)
+    last = 0
+    for lane in lanes:
+        last ^= int.from_bytes(lane[-1], "little")
+    return _blake(length, last.to_bytes(1024, "little"))
+
+
+def encode_parts(*parts):
+    return b"".join(len(p).to_bytes(8, "little") + p for p in parts)
+
+
+SEAL_MAGIC = b"ICSEAL1\x00"
+SEAL_HEADER = 71
+SEAL_OVERHEAD = SEAL_HEADER + 16
+
+
+class StoreKey:
+    """The key of one encrypted store of one tenant."""
+
+    def __init__(self, data_key, store, tenant):
+        self.store, self.tenant = store, tenant.encode()
+        self.root = derive(data_key, store, encode_parts(b"icarus.store.v1", self.tenant))
+        self.id = derive(self.root, store, b"icarus.store.v1.key-id")[:16]
+
+    def open(self, context, sealed, what):
+        if len(sealed) < SEAL_OVERHEAD or sealed[:11] != SEAL_MAGIC + b"\x01\x00\x01":
+            raise Tampered(f"{what} is not sealed in a form ICARUS writes")
+        if sealed[11:27] != self.id:
+            raise Tampered(f"{what} is sealed under another key")
+        key = derive(self.root, sealed[27:59], b"icarus.seal.v1")
+        aad = encode_parts(sealed[:SEAL_HEADER], self.store, self.tenant, *context)
+        plain = gcm_siv_open(key, sealed[59:SEAL_HEADER], sealed[SEAL_HEADER:], aad)
+        if plain is None:
+            raise Tampered(f"{what} was altered or moved")
+        return plain
+
+
+# --------------------------------------------------------------------------------------------
+# The sealed content of an encrypted store
+
+SEALED = "sealed"
+CHUNK = 256 * 1024
+REGION_NAMES = ("slots", "vectors", "text", "edges", "codebook", "graph")
+# The codebook and the search graph are built from the rest: their files are compared with the
+# hashes in the index, and not decrypted.
+READ_REGIONS = 4
+
+
+class SealedContent:
+    """sealed/index and the chunk files it lists, every one of them checked."""
+
+    def __init__(self, folder, data_key, tenant):
+        where = os.path.join(folder, SEALED)
+        index = read_file(os.path.join(where, "index"), missing=b"")
+        if len(index) < 24 or index[:8] != b"ICIDX1\x00\x00":
+            raise Tampered("the index of the encrypted store is missing or altered")
+        self.store = index[8:24]
+        self.key = StoreKey(data_key, self.store, tenant)
+        r = Reader(
+            self.key.open([b"index"], index[24:], "the index of the encrypted store"),
+            "the index of the encrypted store",
+        )
+        if r.number(2) != 1:
+            raise Tampered("the index of the encrypted store is of an unknown format")
+        self.dim = r.number(4)
+        r.number(8)  # the flush that wrote it
+        self.epoch = r.number(8)
+        if r.number(4) != CHUNK:
+            raise Tampered("the encrypted store has an unknown chunk size")
+        self.hash_key = r.take(32)
+        r.number(1)
+        self.regions = []
+        for region, name in enumerate(REGION_NAMES):
+            length, count = r.number(8), r.number(4)
+            if length > 1 << 32 or count != (length + CHUNK - 1) // CHUNK:
+                raise Tampered(f"the index gives an impossible length for the {name}")
+            out = bytearray(length if region < READ_REGIONS else 0)
+            for n in range(count):
+                generation, digest = r.number(8), r.take(48)
+                if not generation:
+                    continue
+                file = f"{region}-{n:06}-{generation:010}"
+                data = read_file(os.path.join(where, file), missing=b"")
+                if sha384(data) != digest:
+                    raise Tampered(f"{SEALED}/{file} is missing or is not what was written")
+                if region >= READ_REGIONS:
+                    continue
+                context = [b"chunk", bytes((region,)), n.to_bytes(4, "little"), generation.to_bytes(8, "little")]
+                plain = self.key.open(context, data, f"{SEALED}/{file}")
+                start = n * CHUNK
+                if len(plain) != min(CHUNK, length - start):
+                    raise Tampered(f"{SEALED}/{file} has the wrong length")
+                out[start : start + len(plain)] = plain
+            self.regions.append(bytes(out))
+        r.done()
+
+
+def data_key_of(vault, tenant, key_file):
+    """The tenant's data key, or (None, why it cannot be had)."""
+    source = vault.bundle["source"]
+    vault_id = vault.bundle["vault_id"]
+    kind = source["type"]
+    if kind == "keyfile":
+        path = key_file or os.environ.get("ICARUS_KEY_FILE") or source["path"]
+        secret = read_file(path)
+        if not 32 <= len(secret) <= 4096:
+            raise Unreadable(f"{path} is not a key file")
+        kek = derive(secret, vault_id.encode(), b"icarus.kek.keyfile.v1")
+    elif kind == "passphrase":
+        phrase = os.environ.get("ICARUS_PASSPHRASE")
+        if not phrase and sys.stdin is not None and sys.stdin.isatty():
+            phrase = getpass.getpass("Passphrase of the key vault: ")
+        if not phrase:
+            return None, "no passphrase was given (ICARUS_PASSPHRASE)"
+        m_kib, t, p, salt = source["m_kib"], source["t"], source["p"], unb64(source["salt"])
+        if not (65536 <= m_kib <= 4 * 1024 * 1024 and 3 <= t <= 64 and 1 <= p <= 64 and len(salt) >= 16):
+            raise Tampered("the key vault asks for Argon2id parameters outside the accepted range")
+        print("deriving the key from the passphrase (about a minute)...", file=sys.stderr)
+        kek = argon2id(phrase.encode(), salt, m_kib, t, p)
+    else:
+        return None, "the key is in the operating system's key store, which this program cannot read"
+
+    def unwrap(purpose, owner, wrapped):
+        key = derive(kek, vault_id.encode(), b"icarus.wrap.v1")
+        aad = fields(b"icarus.vault.v1", vault_id.encode(), purpose, owner.encode())
+        return gcm_siv_open(key, unb64(wrapped["nonce"]), unb64(wrapped["ct"]), aad)
+
+    # The root secret first: it tells a wrong passphrase from an altered data key.
+    if unwrap(b"root", vault.bundle["root"]["key_id"], vault.secrets["root"]) is None:
+        raise Unreadable("that passphrase or key file does not open this key vault")
+    wrapped = vault.secrets["data_keys"].get(tenant)
+    key = None if wrapped is None else unwrap(b"data", tenant, wrapped)
+    if key is None:
+        raise Tampered(f"tenant {tenant}: the data key was removed or altered")
+    return key, None
+
+
+# --------------------------------------------------------------------------------------------
 # The store
 
 GENESIS = b"icarus.audit.genesis"
@@ -803,12 +1150,15 @@ class Report:
     def __init__(self):
         self.verified = self.deleted = self.writes = self.checkpointed = self.pending = 0
         self.adopted = 0
+        self.unread = None  # why the content was not read
+        self.unread_writes = 0
         self.unsigned = []
         self.failures = []
 
 
-def read_write_log(wal, epoch):
-    """The committed transactions not yet copied out. An unfinished last one never happened."""
+def read_write_log(wal, epoch, key):
+    """The committed transactions not yet copied out. An unfinished last one never happened.
+    Without `key` their content cannot be read: each is then returned as None."""
     at = WAL_HEADER_LEN
     out = []
     while True:
@@ -818,8 +1168,14 @@ def read_write_log(wal, epoch):
         if kind == "corrupt":
             raise Tampered("the write log was altered")
         r = Reader(body, "the write log")
-        if r.number(8) != epoch + len(out) + 1:
+        number = r.number(8)
+        if number != epoch + len(out) + 1:
             raise Tampered("the write log is out of order")
+        if key is None:
+            out.append(None)
+            at = after
+            continue
+        r = Reader(key.open([b"wal", number.to_bytes(8, "little")], body[8:], "the write log"), "the write log")
         entry, entry_signature = r.field(), r.field()
         changes = []
         for _ in range(r.number(2)):
@@ -841,9 +1197,10 @@ def read_write_log(wal, epoch):
 
 
 def read_checkpoints(folder, store, tenant):
-    data = read_file(os.path.join(folder, "audit.checkpoints"), missing=b"")
-    if not data:
+    path = os.path.join(folder, "audit.checkpoints")
+    if not os.path.exists(path):
         return []
+    data = read_file(path)
     header = log_header(data, b"ICACKPT1")
     if header is None or header[:2] != (store, tenant):
         raise Tampered("the audit checkpoints are not those of this store")
@@ -851,9 +1208,9 @@ def read_checkpoints(folder, store, tenant):
     out = []
     while True:
         kind, body, after = next_frame(data, at)
-        if kind in ("end", "torn"):
+        if kind == "end":
             return out
-        if kind == "corrupt":
+        if kind != "frame":  # the file is written whole: an unfinished frame was altered
             raise Tampered("the audit checkpoints were altered")
         r = Reader(body, "an audit checkpoint")
         message, key_id, signature = r.field(), r.text(), r.field()
@@ -862,23 +1219,35 @@ def read_checkpoints(folder, store, tenant):
         at = after
 
 
-def verify_store(folder, tenant, vault, report):
-    """Everything about the store but its age. Returns (store id, chain)."""
+# What an encrypted store keeps outside sealed/: the lock, and the two logs that hold signatures.
+NOT_CONTENT = ("shard.lock", "shard.ledger", "shard.ledger.new", "shard.wal", "shard.wal.tmp")
+
+
+def verify_store(folder, tenant, vault, report, key_file=None):
+    """Everything about the store but its age. Returns (store id, chain). Without the key the
+    signed logs are checked and the content is not: `report.unread` says why."""
     there = lambda name: os.path.exists(os.path.join(folder, name))
     if not os.path.isdir(folder):
         raise Unreadable(f"{folder} is not a folder")
     if not there("shard.ledger"):
-        if there("shard.amr"):
+        if there("shard.amr") and not there(SEALED):
             raise Tampered(
                 "there is no signature ledger: a store of ICARUS 0.1.x, or the ledger was removed"
             )
-        raise Unreadable(f"there is no ICARUS store in {folder}")
+        if not there(SEALED):
+            raise Unreadable(f"there is no ICARUS store in {folder}")
+        raise Tampered("there is no signature ledger: it was removed")
     path = lambda name: os.path.join(folder, name)
-    for left in ("shard.txt.compact", "shard.edg.compact"):
-        if there(left):
-            report.failures.append(
-                f"a compaction by an earlier ICARUS was interrupted and left {left}: ICARUS refuses to open this store"
-            )
+    wal_start = read_file(path("shard.wal"), missing=b"")[:8]
+    if not there(SEALED):
+        if wal_start == b"ICWAL004":
+            raise Tampered("the encrypted content of the store is missing")
+        raise Unreadable(f"{folder} is not encrypted: open it with ICARUS 0.2 to migrate it first")
+    if there("migration.commit"):
+        raise Unreadable("a migration of this store was stopped: open it with ICARUS to finish it")
+    for name in sorted(os.listdir(folder)):
+        if name == "signatures.jsonl" or (name.startswith("shard.") and name not in NOT_CONTENT):
+            report.failures.append(f"{name} is a readable file in an encrypted store")
     ledger = read_file(path("shard.ledger"))
     header = log_header(ledger, b"ICLEDGR2")
     if header is None:
@@ -905,7 +1274,17 @@ def verify_store(folder, tenant, vault, report):
         if wal_header(next_wal) == (len(ledger), at[1], at[2]):
             wal, at = next_wal, wal_header(next_wal)
     trusted, audit_len, epoch = at
-    logged = read_write_log(wal, epoch)
+    content = None
+    data_key, report.unread = data_key_of(vault, tenant, key_file)
+    if data_key is not None:
+        content = SealedContent(folder, data_key, tenant)
+        if content.store != store:
+            raise Tampered("the logs are not those of this store's data")
+    logged = read_write_log(wal, epoch, content and content.key)
+    # The data says which write it was last saved at: an older copy of it, put back under
+    # newer logs, is not this store.
+    if content and not epoch <= content.epoch <= epoch + len(logged):
+        raise Tampered("the store's data is not as new as its logs")
 
     if not ledger_start <= trusted <= len(ledger):
         raise Tampered("the signature ledger is shorter than its checkpoint")
@@ -945,7 +1324,9 @@ def verify_store(folder, tenant, vault, report):
         raise Tampered("the audit log does not reach the last checkpoint: it was cut")
 
     overlay = {}
-    if not logged:
+    if logged and content is None:
+        report.unread_writes = len(logged)
+    elif not logged:
         if len(ledger) != trusted:
             raise Tampered("the write log does not account for the end of the signature ledger")
         if len(audit) != audit_len:
@@ -974,7 +1355,7 @@ def verify_store(folder, tenant, vault, report):
             for record, signature, image in changes:
                 if record.tenant != tenant or record.store != store:
                     raise Tampered("the write log belongs to another store")
-                if record.mismatch(image):
+                if record.mismatch(image, content.hash_key):
                     raise Tampered("the write log holds an entry that does not verify")
                 overlay[record.slot] = image
                 latest[record.slot] = (record, signature)
@@ -1004,12 +1385,18 @@ def verify_store(folder, tenant, vault, report):
         if slot not in latest:
             report.failures.append(f"slot {slot} is in the audit log but was removed from the ledger")
 
-    check_slots(folder, tenant, vault, latest, overlay, report)
+    if content is None:
+        # What can be said without the key: every signature of the ledger.
+        for slot, (record, signature) in latest.items():
+            if not vault.verify(tenant, record.key_id, record.alg, record.raw, CTX_RECORD, signature):
+                report.failures.append(f"slot {slot}: the signature is not valid")
+    else:
+        check_slots(content, tenant, vault, latest, overlay, report)
     return store, chain
 
 
-def check_slots(folder, tenant, vault, latest, overlay, report):
-    segment = Segment(folder)
+def check_slots(content, tenant, vault, latest, overlay, report):
+    segment = Segment(content)
     count = max([segment.count] + [slot + 1 for slot in overlay])
     ids = {}
     for slot in range(max([count] + [s + 1 for s in latest])):
@@ -1037,8 +1424,8 @@ def check_slots(folder, tenant, vault, latest, overlay, report):
             wrong = "deleted without a signed tombstone"
         elif record.deleted and not image.deleted:
             wrong = "a deleted record reappeared"
-        elif record.mismatch(image):
-            wrong = f"the {record.mismatch(image)} is not what was signed"
+        elif record.mismatch(image, content.hash_key):
+            wrong = f"the {record.mismatch(image, content.hash_key)} is not what was signed"
         elif not vault.verify(tenant, record.key_id, record.alg, record.raw, CTX_RECORD, signature):
             wrong = "the signature is not valid"
         if wrong:
@@ -1111,16 +1498,20 @@ def run(args):
     anchor = read_anchor(args.anchor) if args.anchor else None
     vault = Vault(args.keys, pinned)
     report = Report()
-    store, chain = verify_store(folder, tenant, vault, report)
+    store, chain = verify_store(folder, tenant, vault, report, args.key_file)
 
     for failure in report.failures:
         print(f"FAIL {failure}")
     for slot in report.unsigned:
         print(f"FAIL slot {slot}: no signature")
-    print(
-        f"{report.verified} verified, {report.deleted} signed deletions, "
-        f"{len(report.unsigned)} unsigned, {len(report.failures)} failed."
-    )
+    if report.unread:
+        print(f"CONTENT NOT CHECKED: the store is encrypted and {report.unread}.")
+        print("checked without it: the signatures of the ledger, the audit log and its checkpoints.")
+    else:
+        print(
+            f"{report.verified} verified, {report.deleted} signed deletions, "
+            f"{len(report.unsigned)} unsigned, {len(report.failures)} failed."
+        )
     if report.adopted:
         print(
             f"{report.adopted} of the verified records were adopted from a 0.1.x store: they are "
@@ -1129,9 +1520,13 @@ def run(args):
     print(f"audit log: {report.writes} writes, {report.checkpointed} under a signed checkpoint.")
     if report.pending:
         print(f"{report.pending} committed writes are still only in the write log (not closed cleanly).")
+    if report.unread_writes:
+        print(f"{report.unread_writes} writes in the write log are sealed and were not checked.")
     rolled = None
     if anchor is None:
         print("rollback not checked: no anchor was given.")
+    elif chain.seq < anchor["epoch"] <= chain.seq + report.unread_writes:
+        print("rollback not checked: the anchor saw a write that is still sealed in the write log.")
     else:
         rolled = judge(anchor, tenant, store, chain, vault)
         if rolled:
@@ -1145,6 +1540,9 @@ def run(args):
     if rolled:
         print(f'store "{tenant}" did NOT verify.')
         return ROLLED_BACK
+    if report.unread:
+        print(f'store "{tenant}": the signed logs verify; its content was NOT verified.')
+        return UNREADABLE
     if anchor is None:
         print(f'store "{tenant}": every record and the audit log verify; its age was not checked.')
         return NOT_CHECKED
@@ -1155,13 +1553,18 @@ def run(args):
 def main(argv=None):
     parser = Arguments(
         description="Check an ICARUS store with the Python standard library only.",
-        epilog="exit status: 0 verified, 1 cannot be read, 2 altered, 3 rolled back, "
+        epilog="exit status: 0 verified, 1 cannot be read or content not checked, 2 altered, 3 rolled back, "
         "4 wrong or missing root fingerprint, 5 verified but rollback not checked",
     )
     parser.add_argument("store", help="the folder of one tenant: <data folder>/<org>")
     parser.add_argument("--keys", required=True, help="the folder that holds vault.json")
     parser.add_argument("--root", help="the root fingerprint you expect")
     parser.add_argument("--anchor", help="an exported anchor, to check the store is not older")
+    parser.add_argument(
+        "--key-file",
+        help="the key file, if not where the vault says; a passphrase is read from "
+        "ICARUS_PASSPHRASE or asked for",
+    )
     parser.add_argument("--org", help="the tenant, if the folder was renamed")
     args = parser.parse_args(argv)
     try:

@@ -87,6 +87,20 @@ impl AsyncIndexer {
             .map_err(map_err)
     }
 
+    /// Load an index from the bytes [`AsyncIndexer::save_into`] wrote.
+    pub fn from_bytes(bytes: &[u8], dim: usize) -> Result<AsyncIndexer> {
+        Self::from_index(MnswIndex::load_from_buffer(bytes, dim).map_err(map_err)?)
+    }
+
+    /// Serialize the current index into a buffer that `room` provides for its length (drains
+    /// pending async adds first).
+    pub fn save_into<'a>(&self, room: impl FnOnce(usize) -> Result<&'a mut [u8]>) -> Result<()> {
+        self.drain();
+        let index = self.index.read().expect("index lock");
+        let out = room(index.serialized_len())?;
+        index.save_to_buffer(out).map_err(map_err)
+    }
+
     /// Wrap an existing `MnswIndex` (fresh or loaded) and start its background add thread.
     fn from_index(index: MnswIndex) -> Result<AsyncIndexer> {
         let index = Arc::new(RwLock::new(index));

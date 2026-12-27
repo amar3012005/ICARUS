@@ -37,6 +37,8 @@ pub enum MsegError {
     Index(String),
     /// The host is big-endian but a native-endian fast path was requested (none in prod).
     Corrupt(String),
+    /// An encrypted store was opened with another key than its own, or without one.
+    WrongKey(String),
 }
 
 impl fmt::Display for MsegError {
@@ -68,6 +70,7 @@ impl fmt::Display for MsegError {
             MsegError::ShardLocked => write!(f, "shard is locked by another process"),
             MsegError::Index(m) => write!(f, "hnsw index error: {m}"),
             MsegError::Corrupt(m) => write!(f, "corrupt segment: {m}"),
+            MsegError::WrongKey(m) => write!(f, "{m}"),
         }
     }
 }
@@ -106,6 +109,7 @@ mod tests {
             MsegError::ShardLocked,
             MsegError::Index("usearch".into()),
             MsegError::Corrupt("oops".into()),
+            MsegError::WrongKey("another key".into()),
         ];
         for v in &variants {
             let s = format!("{v}");

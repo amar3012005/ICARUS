@@ -57,6 +57,12 @@ struct MpqHeader {
 
 /// Serialize `cb` to `path`. `trained_at` is unix nanoseconds (provenance; 0 if unknown).
 pub fn save(cb: &PqCodebook, path: &Path, trained_at: i64) -> Result<()> {
+    std::fs::write(path, to_bytes(cb, trained_at))?;
+    Ok(())
+}
+
+/// The bytes of a `.mpq` file.
+pub fn to_bytes(cb: &PqCodebook, trained_at: i64) -> Vec<u8> {
     let p = cb.params();
     let mut hdr = MpqHeader::new_zeroed();
     hdr.magic = MPQ_MAGIC;
@@ -72,13 +78,16 @@ pub fn save(cb: &PqCodebook, path: &Path, trained_at: i64) -> Result<()> {
     for &c in cb.centroids() {
         buf.extend_from_slice(&c.to_le_bytes());
     }
-    std::fs::write(path, &buf)?;
-    Ok(())
+    buf
 }
 
 /// Load a codebook from `path`, validating magic/version and centroid length.
 pub fn load(path: &Path) -> Result<PqCodebook> {
-    let bytes = std::fs::read(path)?;
+    from_bytes(&std::fs::read(path)?)
+}
+
+/// Read a codebook from the bytes of a `.mpq` file.
+pub fn from_bytes(bytes: &[u8]) -> Result<PqCodebook> {
     if bytes.len() < MPQ_HEADER_SIZE {
         return Err(MpqError::Corrupt("shorter than header".into()));
     }
@@ -98,7 +107,11 @@ pub fn load(path: &Path) -> Result<PqCodebook> {
     if m == 0 || dim == 0 || !dim.is_multiple_of(m) {
         return Err(MpqError::Corrupt("bad m/dim".into()));
     }
-    let n_cent = m * k * (dim / m);
+    let n_cent = m
+        .checked_mul(k)
+        .and_then(|n| n.checked_mul(dim / m))
+        .filter(|n| *n <= bytes.len() / 4)
+        .ok_or_else(|| MpqError::Corrupt("centroid count".into()))?;
     let want = MPQ_HEADER_SIZE + n_cent * 4;
     if bytes.len() != want {
         return Err(MpqError::Corrupt(format!(

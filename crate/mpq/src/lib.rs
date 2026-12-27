@@ -13,4 +13,6 @@ mod format;
 pub use adc::AdcTable;
 pub use codebook::{PqCodebook, PqParams};
 pub use drift::{alignment_score, is_drifted, DRIFT_THRESHOLD};
-pub use format::{load, save, MpqError, Result, MPQ_HEADER_SIZE, MPQ_MAGIC, MPQ_VERSION};
+pub use format::{
+    from_bytes, load, save, to_bytes, MpqError, Result, MPQ_HEADER_SIZE, MPQ_MAGIC, MPQ_VERSION,
+};

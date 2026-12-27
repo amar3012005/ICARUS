@@ -10,9 +10,11 @@ const { spawn } = require('child_process');
 const { HOME, auditSource } = require('./cli-lib.js');
 const keys = require('./keys.js');
 
-// Keep this in lockstep with daemon.js.  It intentionally lives here too so this client can
-// reject an old daemon before issuing any request that carries repository-local memory state.
-const DAEMON_PROTOCOL = 6;
+// The daemon takes this from here. Bump it only when the daemon RPC contract changes
+// incompatibly: a CLI must never reuse an older daemon simply because its /health endpoint
+// answers, since an old one may ignore the repository-scoped cfg sent over RPC and silently
+// route a save to a different shard.
+const DAEMON_PROTOCOL = 7;
 
 /** Operations that change a store. The daemon runs them one at a time per org, and with a
  * passphrase vault only for a caller that sends the passphrase along. */
@@ -248,7 +250,7 @@ async function callMemory(operation, args, cfg, restarted = false) {
   const unlockHere = () => process.stdin.isTTY && keys.needsPassphrase();
   try {
     const { port, token } = await ensureDaemon();
-    const auth = WRITE_OPERATIONS.has(operation) ? process.env.ICARUS_PASSPHRASE || undefined : undefined;
+    const auth = process.env.ICARUS_PASSPHRASE || undefined;
     const result = await request(port, 'POST', '/rpc', { operation, args, cfg, auth, source: auditSource() }, token, RPC_TIMEOUT);
     return result.value;
   } catch (error) {

@@ -12,7 +12,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use icarus_crypto::sig::{self, Algorithm, KeyPair};
 use icarus_crypto::vault::{self, Credentials, NewSource, Signed, Vault};
 use icarus_ledger::{
-    Adopt, AnchorPlace, Error, KeyLocation, RecordSigner, SignedShard, SlotStatus,
+    restore_backup, Adopt, AnchorPlace, Error, KeyLocation, Migration, RecordSigner, SignedShard,
+    SlotStatus,
 };
 use mseg::{Filter, MemoryInput, Shard, SlotImage};
 
@@ -46,7 +47,14 @@ fn open_vault(root: &Path) -> Vault {
 }
 
 fn open(root: &Path) -> SignedShard {
-    SignedShard::open(&root.join("data"), TENANT, DIM, keys(root)).unwrap()
+    SignedShard::open(
+        &root.join("data"),
+        TENANT,
+        DIM,
+        keys(root),
+        &mut open_vault(root),
+    )
+    .unwrap()
 }
 
 impl World {
@@ -86,11 +94,65 @@ impl World {
         open(self.path())
     }
     fn seen(&self) -> BTreeMap<u32, Option<SlotImage>> {
-        let mut shard = Shard::open(&self.path().join("data"), TENANT, DIM).unwrap();
+        let data = self.path().join("data");
+        let mut shard = if self.dir().join("sealed").exists() {
+            let key = self.vault().existing_data_key(TENANT).unwrap().unwrap();
+            Shard::open_sealed(&data, TENANT, DIM, &key, None).unwrap()
+        } else {
+            Shard::open(&data, TENANT, DIM).unwrap()
+        };
         let segment = shard.segment();
         (0..segment.slot_count())
             .map(|slot| (slot, segment.image(slot).ok()))
             .collect()
+    }
+}
+
+/// Every file below a folder, by its path inside it.
+fn files_of(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.file_name().is_some_and(|n| n != "shard.lock") {
+                let name = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                files.insert(name, fs::read(path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Nothing of the plain store is left, and nothing in the folder, backup included, can be read.
+fn nothing_plain(world: &World, needles: &[&str]) {
+    let vector: Vec<u8> = [1.0_f32, 1.0, 0.5, 0.25]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    for (name, bytes) in files_of(&world.dir()) {
+        assert!(
+            !(name.starts_with("shard.")
+                && !["shard.ledger", "shard.wal"].contains(&name.as_str()))
+                && name != "signatures.jsonl"
+                && !name.starts_with("migrat"),
+            "left behind: {name}"
+        );
+        for needle in needles {
+            assert!(!holds(&bytes, needle.as_bytes()), "{name} holds {needle}");
+        }
+        assert!(!holds(&bytes, &vector), "{name} holds a vector");
     }
 }
 
@@ -177,7 +239,7 @@ fn only_what_an_old_signature_proves_is_signed() {
     let (world, old) = World::upgraded();
     old_store(&world, &old);
     let before = world.seen();
-    let signatures = fs::read(world.dir().join("signatures.jsonl")).unwrap();
+    let files = files_of(&world.dir());
 
     let mut store = world.open();
     // Before the migration the store reads as it did: everything that is not deleted or replaced.
@@ -199,11 +261,21 @@ fn only_what_an_old_signature_proves_is_signed() {
     );
 
     let done = store.migrate(&mut world.vault(), &[], &nothing()).unwrap();
-    assert_eq!(done, plan);
+    assert_eq!(plan.backup, None, "a plan makes no backup");
+    let backup = done.backup.clone().expect("a migration leaves a backup");
+    assert_eq!(
+        Migration {
+            backup: None,
+            ..done
+        },
+        plan
+    );
     drop(store);
+    nothing_plain(&world, &["bravo, edited", "foxtrot", "over two lines"]);
+    assert!(world.dir().join("signatures.sealed").exists());
 
     let mut store = world.open();
-    assert!(!store.is_legacy() && !store.is_migrating());
+    assert!(!store.is_legacy() && !store.needs_migration());
     let report = store.verify_all().unwrap();
     assert!(!report.legacy, "{report:?}");
     assert_eq!(
@@ -229,13 +301,30 @@ fn only_what_an_old_signature_proves_is_signed() {
         assert!(store.inspect(slot).is_ok());
     }
 
-    // Content and old files are untouched.
+    // The content is what it was, and the backup gives back the old files, byte for byte.
     drop(store);
     assert_eq!(world.seen(), before);
+    let restored = world.path().join("restored");
     assert_eq!(
-        fs::read(world.dir().join("signatures.jsonl")).unwrap(),
-        signatures
+        restore_backup(&mut world.vault(), &backup, &restored).unwrap(),
+        TENANT
     );
+    assert_eq!(files_of(&restored.join(TENANT)), files);
+    // Nowhere else than a new folder, and not from a copy that was altered.
+    assert!(restore_backup(&mut world.vault(), &backup, &restored).is_err());
+    let sealed = fs::read(&backup).unwrap();
+    for at in [9, sealed.len() / 2, sealed.len() - 20] {
+        let mut altered = sealed.clone();
+        altered[at] ^= 1;
+        let copy = world.path().join("altered.backup");
+        fs::write(&copy, altered).unwrap();
+        let into = world.path().join(format!("never-{at}"));
+        assert!(
+            restore_backup(&mut world.vault(), &copy, &into).is_err(),
+            "byte {at}"
+        );
+        assert!(!into.join(TENANT).join("shard.amr").exists(), "byte {at}");
+    }
     let mut store = world.open();
 
     // Run again: nothing left to do, and the old signatures are not looked at any more.
@@ -327,6 +416,31 @@ fn what_nothing_proves_is_signed_only_when_adopted_and_stays_marked() {
 }
 
 #[test]
+fn what_differs_by_the_flag_alone_can_be_adopted_after_the_migration() {
+    let (world, old) = World::upgraded();
+    old_store(&world, &old);
+    let mut vault = world.vault();
+    let mut store = world.open();
+    store.migrate(&mut vault, &[], &nothing()).unwrap();
+    let flag = Adopt {
+        superseded: true,
+        ..Adopt::default()
+    };
+    let plan = store.plan_migration(&[], &flag).unwrap();
+    assert_eq!(plan.adopted, vec![2], "{plan:?}");
+    let done = store.migrate(&mut vault, &[], &flag).unwrap();
+    assert_eq!(done.adopted, vec![2], "{done:?}");
+    assert!(matches!(
+        store.verify_slot(2).unwrap(),
+        SlotStatus::Verified { adopted: true, .. }
+    ));
+    // The other records that nothing proves stay out.
+    for slot in [3, 4] {
+        assert_eq!(store.verify_slot(slot).unwrap(), SlotStatus::Unsigned);
+    }
+}
+
+#[test]
 fn an_old_key_kept_elsewhere_can_be_named() {
     // A vault made where 0.1.x never ran knows no old key.
     let old = sig::generate(Algorithm::MlDsa65).unwrap();
@@ -379,10 +493,10 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// Run again what was interrupted, and see that nothing is missing.
-fn finish(world: &World, context: &str) {
+fn finish(world: &World, original: &BTreeMap<u32, Option<SlotImage>>, context: &str) {
     let mut vault = world.vault();
     let mut store = world.open();
-    if store.is_legacy() || store.is_migrating() {
+    if store.needs_migration() {
         assert!(
             matches!(
                 store.insert(&mut vault, mem("too early")),
@@ -396,6 +510,8 @@ fn finish(world: &World, context: &str) {
     assert_eq!(done.already + done.verified, 300, "{context}: {done:?}");
     assert_eq!(done.unsigned, vec![300], "{context}");
     drop(store);
+    assert_eq!(&world.seen(), original, "{context}");
+    nothing_plain_but_records(world);
     let mut store = world.open();
     let report = store.verify_all().unwrap();
     assert!(!report.legacy, "{context}: {report:?}");
@@ -410,14 +526,20 @@ fn finish(world: &World, context: &str) {
     store.insert(&mut vault, mem("afterwards")).unwrap();
 }
 
+/// As [`nothing_plain`], for the large store.
+fn nothing_plain_but_records(world: &World) {
+    nothing_plain(world, &["record 12", "record 299"]);
+}
+
 #[test]
 fn migration_child() {
     let Ok(root) = std::env::var("ICARUS_TEST_ROOT") else {
         return;
     };
     let root = PathBuf::from(root);
-    let mut vault = open_vault(&root);
+    // Opened first: opening a store takes the vault for a moment.
     let mut store = open(&root);
+    let mut vault = open_vault(&root);
     println!("\nready");
     store.migrate(&mut vault, &[], &Adopt::default()).unwrap();
 }
@@ -440,6 +562,7 @@ fn child(root: &Path, point: &str) -> Command {
 fn a_migration_stopped_at_any_step_completes_when_run_again() {
     let (world, old) = World::upgraded();
     large_old_store(&world, &old);
+    let original = world.seen();
     let start = tempfile::tempdir().unwrap();
     copy_tree(&world.path().join("data"), start.path());
     let put_back = || {
@@ -448,7 +571,7 @@ fn a_migration_stopped_at_any_step_completes_when_run_again() {
         copy_tree(start.path(), &world.path().join("data"));
     };
     for point in [
-        "migrate-marked",
+        "migrate-backup-written",
         "before-wal",
         "wal-partial",
         "wal-synced",
@@ -458,11 +581,19 @@ fn a_migration_stopped_at_any_step_completes_when_run_again() {
         "audit-partial",
         "after-audit",
         "migrate-batch",
+        "seal-chunks-written",
+        "seal-index-staged",
+        "seal-committed",
+        "migrate-staged",
+        "migrate-committed",
+        "migrate-moved-data",
+        "migrate-moved-log",
+        "migrate-removed-one",
     ] {
         put_back();
         let status = child(world.path(), point).output().unwrap().status;
         assert_eq!(status.code(), Some(86), "never reached {point}");
-        finish(&world, point);
+        finish(&world, &original, point);
     }
 }
 
@@ -470,6 +601,7 @@ fn a_migration_stopped_at_any_step_completes_when_run_again() {
 fn a_migration_that_is_killed_completes_when_run_again() {
     let (world, old) = World::upgraded();
     large_old_store(&world, &old);
+    let original = world.seen();
     let start = tempfile::tempdir().unwrap();
     copy_tree(&world.path().join("data"), start.path());
     for wait in [0, 20, 100, 300, 900] {
@@ -489,7 +621,7 @@ fn a_migration_that_is_killed_completes_when_run_again() {
         }
         running.kill().unwrap();
         running.wait().unwrap();
-        finish(&world, &format!("killed after {wait} ms"));
+        finish(&world, &original, &format!("killed after {wait} ms"));
     }
 }
 
@@ -497,6 +629,8 @@ fn a_migration_that_is_killed_completes_when_run_again() {
 fn a_store_that_had_a_ledger_is_not_taken_for_an_old_one() {
     let (world, old) = World::upgraded();
     old_store(&world, &old);
+    let plain = tempfile::tempdir().unwrap();
+    copy_tree(&world.dir(), plain.path());
     let mut vault = world.vault();
     let mut store = world.open();
     store.migrate(&mut vault, &[], &nothing()).unwrap();
@@ -504,8 +638,10 @@ fn a_store_that_had_a_ledger_is_not_taken_for_an_old_one() {
         .rewrite_text(&mut vault, 0, "written after the migration")
         .unwrap();
     drop(store);
+    let encrypted = tempfile::tempdir().unwrap();
+    copy_tree(&world.dir(), encrypted.path());
 
-    // Everything the new version wrote is removed: what is left looks like 0.1.x.
+    // The logs are removed: an encrypted store without them is damaged, not old.
     for name in [
         "shard.ledger",
         "shard.wal",
@@ -515,11 +651,32 @@ fn a_store_that_had_a_ledger_is_not_taken_for_an_old_one() {
         let _ = fs::remove_file(world.dir().join(name));
     }
     let mut store = world.open();
+    assert!(!store.is_legacy());
+    assert!(matches!(
+        store.migrate(&mut vault, &[], &nothing()),
+        Err(Error::StoreTampered(_))
+    ));
+    assert!(store.anchor_accept(&mut vault).is_err());
+    assert!(!world.dir().join("shard.ledger").exists());
+    drop(store);
+
+    // Everything the new version wrote is replaced by the files of 0.1.x, with the record that
+    // was rewritten: what is left looks like 0.1.x.
+    fs::remove_dir_all(world.dir()).unwrap();
+    copy_tree(plain.path(), &world.dir());
+    let mut shard = Shard::open(&world.path().join("data"), TENANT, DIM).unwrap();
+    shard
+        .segment()
+        .rewrite_text(0, "written after the migration")
+        .unwrap();
+    drop(shard);
+    let mut store = world.open();
     assert!(matches!(
         store.migrate(&mut vault, &[], &nothing()),
         Err(Error::RolledBack(_))
     ));
     assert!(!world.dir().join("shard.ledger").exists());
+    assert!(!world.dir().join("sealed").exists());
 
     // Somebody who knows why can say so, and migrate.
     store.anchor_accept(&mut vault).unwrap();
@@ -543,11 +700,19 @@ fn a_store_from_0_1_x_cannot_be_migrated_without_the_passphrase_of_a_key() {
         fn sign_checkpoint(&mut self, _: &[u8]) -> icarus_ledger::Result<Signed> {
             unreachable!()
         }
+        fn data_key(
+            &mut self,
+            _: &str,
+            _: bool,
+        ) -> icarus_ledger::Result<zeroize::Zeroizing<Vec<u8>>> {
+            unreachable!("asked for before the signing key was")
+        }
     }
     let (world, old) = World::upgraded();
     old_store(&world, &old);
+    let before = files_of(&world.dir());
     let mut store = world.open();
     assert!(store.migrate(&mut Locked, &[], &nothing()).is_err());
-    assert!(!world.dir().join("shard.ledger").exists());
-    assert!(!world.dir().join("migration.pending").exists());
+    drop(store);
+    assert_eq!(files_of(&world.dir()), before);
 }

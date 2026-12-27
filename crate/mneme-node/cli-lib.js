@@ -75,7 +75,7 @@ function openStore(cfg, org, opts = {}) {
   let lastErr;
   for (let attempt = 0; attempt <= attempts; attempt++) {
     try {
-      store = getMnemeStore().open(cfg.dataRoot, org, cfg.dim);
+      store = openWithVault(cfg, org);
       _storeCache.set(key, store);
       return store;
     } catch (e) {
@@ -93,6 +93,22 @@ function openStore(cfg, org, opts = {}) {
     + `If it's a stale/orphaned process (its parent coding-agent session already ended), it's safe to stop it: kill <pid>\n`
     + `If it's a live session actively using this org, wait for it to finish, or use a different --org.`
   );
+}
+
+/** A store is encrypted, so it is opened with the vault. Without one (or with one that does not
+ * open) the engine still reads a store that is not encrypted, and says what it needs otherwise. */
+function openWithVault(cfg, org) {
+  let vault;
+  let failed;
+  if (keys.exists()) {
+    try { vault = keys.unlock(cfg); } catch (e) { failed = e; }
+  }
+  try {
+    return getMnemeStore().open(cfg.dataRoot, org, cfg.dim, vault);
+  } catch (e) {
+    if (failed && /ICARUS_VAULT_/.test(e.message || '')) throw failed;
+    throw e;
+  }
 }
 
 const HOME = process.env.ICARUS_HOME || process.env.MNEME_HOME || path.join(os.homedir(), '.icarus');
@@ -215,11 +231,12 @@ function readOldKey(file) {
 }
 
 /** The records the engine left unsigned, with the start of their text so a person can decide. */
-function heldBack(store, report, limit = 20) {
+function heldBack(store, report, legacy, limit = 20) {
+  const by = legacy ? '0.1.x ' : '';
   const why = [
-    ...report.unsigned.map((slot) => [slot, 'no 0.1.x signature']),
-    ...report.invalid.map((slot) => [slot, 'its 0.1.x signature does not verify']),
-    ...report.superseded.map((slot) => [slot, '0.1.x signed an earlier text']),
+    ...report.unsigned.map((slot) => [slot, `no ${by}signature`]),
+    ...report.invalid.map((slot) => [slot, `its ${by}signature does not verify`]),
+    ...report.superseded.map((slot) => [slot, legacy ? '0.1.x signed an earlier text' : 'an earlier text was signed']),
   ].sort((a, b) => a[0] - b[0]);
   return why.slice(0, limit).map(([slot, reason]) => ({ slot, reason, text: store.inspectSlot(slot).slice(0, 80) }));
 }
@@ -230,9 +247,16 @@ function migrateStore(cfg, org, options = {}) {
   const adopt = options.adopt || {};
   if (!options.dryRun) requireSigner(cfg, org);
   const store = openStore(cfg, org);
-  const pending = store.isLegacy() || store.isMigrating();
+  const pending = store.needsMigration();
+  const legacy = store.isLegacy(); // asked before the migration changes the answer
   const report = options.dryRun ? store.planMigration(oldKeys, adopt) : store.migrate(oldKeys, adopt);
-  return { pending, report, heldBack: heldBack(store, report) };
+  return { pending, legacy, report, heldBack: heldBack(store, report, legacy) };
+}
+
+/** Write the plain store an encrypted backup holds into the empty folder `into`. */
+function restoreStore(cfg, backup, into) {
+  const tenant = require('./native.js').restoreBackup(backup, into, keys.unlock(cfg));
+  return { tenant, into };
 }
 
 // The audit log. The engine writes one signed, hash-chained entry for every write, checks it
@@ -380,11 +404,17 @@ function backupMemoryShards(cfg) {
   const dest = path.join(HOME, 'backups', stamp);
   fs.mkdirSync(dest, { recursive: true });
   const copies = [];
+  const plain = [];
   const copyRoot = (src, name) => {
     if (!src || !fs.existsSync(src)) return;
     const target = path.join(dest, name);
     fs.cpSync(src, target, { recursive: true });
     copies.push(target);
+    // A store that is not encrypted yet is as readable in the copy as it is where it lies.
+    for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
+      const dir = path.join(target, entry.name);
+      if (entry.isDirectory() && fs.existsSync(path.join(dir, 'shard.amr'))) plain.push(dir);
+    }
   };
   copyRoot(globalDataRoot(), 'global');
   if (cfg && cfg.dataRoot && path.resolve(cfg.dataRoot) !== path.resolve(globalDataRoot())) {
@@ -392,21 +422,21 @@ function backupMemoryShards(cfg) {
   }
   const repo = findRepoIcarusDataRoot();
   if (repo) copyRoot(repo, 'repo-cwd');
-  return { dest, copies };
+  return { dest, copies, plain };
 }
 
 /** Physically creates a repo-local shard NOW (setup time), not lazily on first save — matches
  * the real ask: running setup should leave a real, existing org slot behind, not just a name
  * referenced in some instruction text with nothing backing it yet. Idempotent: opening an
  * already-existing shard is just a normal open, not a reset. `.icarus/data/` is NOT gitignored:
- * project .amr shards are durable memory and may be committed. Only `.icarus/runtime/` and
+ * project shards are durable memory and may be committed (they are encrypted). Only `.icarus/runtime/` and
  * `.icarus-graph/` stay ignored. A legacy broad `.icarus/` or `.icarus/data/` rule is narrowed
  * on re-run. */
 function initRepoShard(repo, orgName, dim = 1024) {
   const dataRoot = path.join(path.resolve(repo), '.icarus', 'data');
   fs.mkdirSync(dataRoot, { recursive: true });
-  const store = openStore({ dataRoot, dim }, orgName);
-  store.flush();
+  // Without a vault there is nothing to encrypt with: the shard is then made by the first write.
+  if (keys.exists()) openStore({ dataRoot, dim }, orgName).flush();
   const gitignorePath = path.join(path.resolve(repo), '.gitignore');
   const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
   // Older project installers ignored the entire `.icarus/` directory. That is safe for a
@@ -2239,20 +2269,30 @@ function realDiskBytes(stat) {
   return (typeof stat.blocks === 'number' && stat.blocks >= 0) ? stat.blocks * 512 : stat.size;
 }
 
+/** What a store's folder takes on disk; an encrypted store keeps its chunks in folders. */
+function folderBytes(dir, seen) {
+  let bytes = 0;
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) { bytes += folderBytes(file, seen); continue; }
+      try {
+        const st = fs.statSync(file);
+        bytes += realDiskBytes(st); // real allocated blocks, not the sparse pre-allocated logical size
+        if (seen) seen(st);
+      } catch (_) { /* race with a concurrent writer */ }
+    }
+  } catch (_) { /* dir vanished mid-scan */ }
+  return bytes;
+}
+
 function shardsInRoot(dataRoot) {
   let orgs = [];
   try {
     orgs = fs.readdirSync(dataRoot, { withFileTypes: true }).filter((e) => e.isDirectory());
   } catch (_) { return []; }
   return orgs.map((o) => {
-    const dir = path.join(dataRoot, o.name);
-    let bytes = 0;
-    try {
-      for (const f of fs.readdirSync(dir)) {
-        try { bytes += realDiskBytes(fs.statSync(path.join(dir, f))); } catch (_) { /* race with a concurrent writer */ }
-      }
-    } catch (_) { /* dir vanished */ }
-    return { org: o.name, bytesOnDisk: bytes, dataRoot };
+    return { org: o.name, bytesOnDisk: folderBytes(path.join(dataRoot, o.name)), dataRoot };
   });
 }
 
@@ -2288,19 +2328,11 @@ function listOrgsWithMeta(cfg) {
     orgs = fs.readdirSync(cfg.dataRoot, { withFileTypes: true }).filter((e) => e.isDirectory());
   } catch (_) { return []; }
   return orgs.map((o) => {
-    const dir = path.join(cfg.dataRoot, o.name);
-    let bytes = 0;
     let createdAt = null;
-    try {
-      for (const f of fs.readdirSync(dir)) {
-        try {
-          const st = fs.statSync(path.join(dir, f));
-          bytes += realDiskBytes(st); // real allocated blocks, not the sparse pre-allocated logical size
-          const bt = (st.birthtimeMs && st.birthtimeMs > 0) ? st.birthtime : st.mtime;
-          if (!createdAt || bt < createdAt) createdAt = bt;
-        } catch (_) { /* race with a concurrent writer */ }
-      }
-    } catch (_) { /* dir vanished mid-scan */ }
+    const bytes = folderBytes(path.join(cfg.dataRoot, o.name), (st) => {
+      const bt = (st.birthtimeMs && st.birthtimeMs > 0) ? st.birthtime : st.mtime;
+      if (!createdAt || bt < createdAt) createdAt = bt;
+    });
     return { org: o.name, bytesOnDisk: bytes, createdAt };
   }).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 }
@@ -2541,7 +2573,7 @@ module.exports = {
   INGESTABLE_EXTS, HIVEMIND_INGESTABLE_EXTS, HIVEMIND_UPLOAD_EXTS, IMAGE_EXTS, scanIngestable, noIngestableFilesReason,
   pickFolderNative,
   ingestDir, recallQuery, recallQueryOn, statusReport,
-  embeddingsConfigured, openStore, llmConfigured, summarize, extractSkill, skillSave, skillList,
+  embeddingsConfigured, openStore, restoreStore, llmConfigured, summarize, extractSkill, skillSave, skillList,
   OPENROUTER_KEYCHAIN_SERVICE, DEFAULT_OPENROUTER_SYNTHESIS_MODEL, openRouterApiKey, setOpenRouterApiKey, resolveSynthesisModel, fetchOpenRouterModels, fetchOpenRouterModel,
   selectOpenRouterModels, reasoningForModel, buildGroundedChatRequest, consumeOpenRouterSse, classifyChatFailure, chatWithOpenRouter, createPersonaSkill, selectPersonaSkill, clearPersonaSkill, activePersonaSkill,
   parseClaudeTranscript, SKILLS_DIR, LAYER_MEMORY, LAYER_EVIDENCE, LAYER_COGNITIVE, LAYER_SKILL,

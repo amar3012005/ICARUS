@@ -8,12 +8,15 @@
 //! did before or as it does after.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mseg_format::{flags, MsegError, Result, TextRef, EDGE_WIRE_BYTES};
+use zeroize::Zeroizing;
 
+use super::sealed::Region;
+use super::store::Store;
 use super::Segment;
 
 const MAGIC: &[u8; 8] = b"ICRSCMP1";
@@ -211,7 +214,12 @@ impl Segment {
     /// A crash at any point leaves every memory readable: the next [`Segment::open`] finishes
     /// or discards the compaction. After an error past the commit point, text and edges are
     /// refused until the segment is opened again (or this is called again).
+    ///
+    /// An encrypted segment is rewritten in memory and committed by one flush.
     pub fn compact(&mut self) -> Result<u64> {
+        if self.is_sealed() {
+            return self.compact_sealed();
+        }
         self.finish_compaction()?;
         self.flush()?;
         let files = Files::of(&self.dir, &self.name);
@@ -243,7 +251,22 @@ impl Segment {
 
     /// Write the live blocks to the new files. No slot changes.
     fn stage_compaction(&mut self, files: &Files) -> Result<Journal> {
-        let mut text = Vec::new();
+        let (text, edges, moves) = self.live_blocks()?;
+        create_synced(&files.txt_next, &text)?;
+        crash_point("compact-staged-text");
+        create_synced(&files.edg_next, &edges)?;
+        Ok(Journal {
+            text_len: text.len() as u64,
+            edge_len: edges.len() as u64,
+            moves,
+        })
+    }
+
+    /// The text and edge blocks of the live slots, packed, and where each slot's block goes.
+    #[allow(clippy::type_complexity)]
+    fn live_blocks(&self) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>, Vec<Move>)> {
+        // Sized once: a buffer that grows would leave copies of the text behind.
+        let mut text = Zeroizing::new(Vec::with_capacity(self.txt_len as usize));
         let mut edges = Vec::new();
         let mut moves = Vec::new();
         for i in 0..self.slot_count() as usize {
@@ -265,9 +288,8 @@ impl Segment {
                 m.text_ptr = Some(text.len() as u32);
                 let start = text.len();
                 text.resize(start + slot.text_len_lz4() as usize, 0);
-                self.txt_file
-                    .seek(SeekFrom::Start(u64::from(slot.text_ptr())))?;
-                self.txt_file.read_exact(&mut text[start..])?;
+                self.store
+                    .read_text(u64::from(slot.text_ptr()), &mut text[start..])?;
             }
             if slot.has_flag(flags::EDGE_OVERFLOW) {
                 let (ptr, count) = slot.edge_overflow();
@@ -279,28 +301,13 @@ impl Segment {
                 moves.push(m);
             }
         }
-        create_synced(&files.txt_next, &text)?;
-        crash_point("compact-staged-text");
-        create_synced(&files.edg_next, &edges)?;
-        Ok(Journal {
-            text_len: text.len() as u64,
-            edge_len: edges.len() as u64,
-            moves,
-        })
+        Ok((text, edges, moves))
     }
 
-    /// Carry out a committed compaction. Every step can be repeated, so this also finishes one
-    /// that stopped anywhere after the commit. Does nothing when there is none.
-    pub(super) fn finish_compaction(&mut self) -> Result<()> {
-        let files = Files::of(&self.dir, &self.name);
-        let Some(journal) = files.journal()? else {
-            return Ok(());
-        };
-        self.interrupted = true;
-        self.check_journal(&files, &journal)?;
-
-        for (n, m) in journal.moves.iter().enumerate() {
-            if n == journal.moves.len() / 2 {
+    /// Point every slot at its block's new place.
+    fn move_slots(&mut self, moves: &[Move]) -> Result<()> {
+        for (n, m) in moves.iter().enumerate() {
+            if n == moves.len() / 2 {
                 crash_point("compact-mid-apply");
             }
             let mut slot = self.slot(m.slot as usize)?;
@@ -313,8 +320,52 @@ impl Segment {
             }
             self.write_slot(m.slot as usize, &slot)?;
         }
-        self.mmap.flush()?;
-        self.mseg_file.sync_all()?;
+        Ok(())
+    }
+
+    fn mark_compacted(&mut self, text_len: u64) {
+        let compacted_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        self.with_header_mut(|h| {
+            h.set_var_region_len(text_len as u32);
+            h.set_last_compact_at(compacted_at);
+        });
+    }
+
+    /// Nothing of this is on disk before the flush, and the flush commits it whole.
+    fn compact_sealed(&mut self) -> Result<u64> {
+        self.flush()?;
+        let before = self.txt_len + self.edg_len;
+        let (text, edges, moves) = self.live_blocks()?;
+        let after = (text.len() + edges.len()) as u64;
+        self.move_slots(&moves)?;
+        if let Store::Sealed(sealed) = &mut self.store {
+            sealed.replace(Region::Text, &text)?;
+            sealed.replace(Region::Edges, &edges)?;
+        }
+        self.txt_len = text.len() as u64;
+        self.edg_len = edges.len() as u64;
+        self.mark_compacted(self.txt_len);
+        self.flush()?;
+        Ok(before.saturating_sub(after))
+    }
+
+    /// Carry out a committed compaction. Every step can be repeated, so this also finishes one
+    /// that stopped anywhere after the commit. Does nothing when there is none.
+    pub(super) fn finish_compaction(&mut self) -> Result<()> {
+        let files = Files::of(&self.dir, &self.name);
+        let Some(journal) = files.journal()? else {
+            return Ok(());
+        };
+        self.interrupted = true;
+        self.check_journal(&files, &journal)?;
+
+        self.move_slots(&journal.moves)?;
+        let store = self.files()?;
+        store.mmap.flush()?;
+        store.mseg_file.sync_all()?;
         crash_point("compact-slots-moved");
 
         if files.txt_next.exists() {
@@ -327,20 +378,15 @@ impl Segment {
         sync_dir(&self.dir)?;
         crash_point("compact-edges-replaced");
 
-        self.txt_file = OpenOptions::new().read(true).write(true).open(&files.txt)?;
+        let store = self.files()?;
+        store.txt_file = OpenOptions::new().read(true).write(true).open(&files.txt)?;
+        store.edg_file = OpenOptions::new().read(true).write(true).open(&files.edg)?;
         self.txt_len = journal.text_len;
-        self.edg_file = OpenOptions::new().read(true).write(true).open(&files.edg)?;
         self.edg_len = journal.edge_len;
-        let compacted_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        self.with_header_mut(|h| {
-            h.set_var_region_len(journal.text_len as u32);
-            h.set_last_compact_at(compacted_at);
-        });
-        self.mmap.flush()?;
-        self.mseg_file.sync_all()?;
+        self.mark_compacted(journal.text_len);
+        let store = self.files()?;
+        store.mmap.flush()?;
+        store.mseg_file.sync_all()?;
         remove_if_there(&files.journal)?;
         sync_dir(&self.dir)?;
         self.interrupted = false;

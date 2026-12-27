@@ -7,8 +7,10 @@ use mseg::MsegError;
 
 #[derive(Debug)]
 pub enum Error {
-    /// A store written by ICARUS 0.1.x: readable, not writable until it is migrated.
+    /// A store that is not encrypted: readable, not writable until it is migrated.
     NeedsMigration,
+    /// The key at hand is not the one this store was encrypted with.
+    WrongKey(String),
     /// The ledger or the write log does not agree with itself or with the store.
     StoreTampered(String),
     /// The store is older than, or not the one, its rollback anchor saw.
@@ -28,6 +30,7 @@ impl Error {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NeedsMigration => "ICARUS_STORE_NEEDS_MIGRATION",
+            Self::WrongKey(_) => "ICARUS_STORE_WRONG_KEY",
             Self::StoreTampered(_) => "ICARUS_STORE_TAMPERED",
             Self::RolledBack(_) => "ICARUS_STORE_ROLLED_BACK",
             Self::RecordTampered(_) => "ICARUS_RECORD_TAMPERED",
@@ -47,11 +50,12 @@ impl fmt::Display for Error {
             Self::Engine(e) => e.fmt(f),
             Self::NeedsMigration => write!(
                 f,
-                "{}: this store was written by an earlier ICARUS and is not migrated yet. It can \
-                 be read; before it can be written, run: icarus migrate store --org <name>",
+                "{}: this store is not encrypted: an earlier ICARUS wrote it. It can be read; \
+                 before it can be written, run: icarus migrate store --org <name>",
                 self.code()
             ),
             Self::StoreTampered(m)
+            | Self::WrongKey(m)
             | Self::RolledBack(m)
             | Self::RecordTampered(m)
             | Self::Invalid(m)
@@ -70,7 +74,13 @@ impl From<vault::Error> for Error {
 
 impl From<MsegError> for Error {
     fn from(e: MsegError) -> Self {
-        Self::Engine(e)
+        match e {
+            MsegError::WrongKey(m) => Self::WrongKey(m),
+            // What the engine cannot read back as it wrote it was altered or damaged. Either
+            // way it is refused and reported as that.
+            MsegError::Corrupt(m) => Self::StoreTampered(format!("corrupt segment: {m}")),
+            other => Self::Engine(other),
+        }
     }
 }
 

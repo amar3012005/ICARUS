@@ -199,7 +199,7 @@ export interface AdoptChoice {
   superseded?: boolean
   slots?: Array<number>
 }
-/** What a migration from 0.1.x signed, or would sign. */
+/** What a migration signed, or would sign. */
 export interface MigrationReport {
   /** Records whose 0.1.x signature verified. */
   verified: number
@@ -216,6 +216,10 @@ export interface MigrationReport {
   /** Signed by 0.1.x with another text than they hold now: left unsigned and held back. */
   superseded: Array<number>
   unreadable: Array<SlotFailure>
+  /** The encrypted copy of the store as it was, when this run encrypted it. */
+  backup?: string
+  /** The git repository a plain store lies in: what was committed there stays readable. */
+  gitRepository?: string
 }
 export interface SlotFailure {
   slotId: number
@@ -233,6 +237,8 @@ export interface StoreCheck {
   storeError?: string
   /** Written by 0.1.x: readable, not writable until migrated. */
   legacy: boolean
+  /** The store's files are encrypted. */
+  encrypted: boolean
   /** The audit log checked against the store; absent for a store without one. */
   audit?: AuditCheck
   rollback: RollbackCheck
@@ -267,6 +273,11 @@ export interface AuditRow {
 export declare function forgetAnchor(dataRoot: string, orgId: string): void
 /** Where a write came from, for the audit log. Anything else is refused. */
 export declare function auditSources(): Array<string>
+/**
+ * Write the plain store an encrypted backup holds into the empty folder `into`, and return
+ * its tenant. The vault must be the one the backup was made with.
+ */
+export declare function restoreBackup(backup: string, into: string, vault?: KeyVault | undefined | null): string
 /** An opened vault. Signs; never gives out a key. */
 export declare class KeyVault {
   /**
@@ -298,24 +309,29 @@ export declare class MnemeStore {
   /**
    * Open (or create) the shard for `org_id` under `data_root` with embedding dimension `dim`.
    * Builds the id→slot index with one mmap scan of live slots.
+   *
+   * The store is encrypted, so opening it needs the vault: pass the opened one, or one is
+   * opened from the environment (ICARUS_PASSPHRASE, key file or OS key store).
    */
-  static open(dataRoot: string, orgId: string, dim: number): MnemeStore
+  static open(dataRoot: string, orgId: string, dim: number, vault?: KeyVault | undefined | null): MnemeStore
   /** Sign with an already opened vault (the CLI asks for a passphrase, the engine never does). */
   attachVault(vault: KeyVault): void
   /** Check one slot: its content, its signed place and the signature. */
   verifySlot(slotId: number): SlotCheck
   /** True for a store written by 0.1.x: no signed ledger yet, so it opens for reading only. */
   isLegacy(): boolean
-  /** True when a migration was started and did not finish. */
-  isMigrating(): boolean
+  /** True for a store that is not encrypted: it opens for reading only until `migrate()`. */
+  needsMigration(): boolean
+  /** True when the store's files are encrypted. */
+  isEncrypted(): boolean
   /**
-   * What `migrate()` would sign. Nothing is written. `old_keys` are 0.1.x public keys
+   * What `migrate()` would do. Nothing is written. `old_keys` are 0.1.x public keys
    * (the file `ml-dsa-pk`) beside the one the key vault holds.
    */
   planMigration(oldKeys?: Array<Buffer> | undefined | null, adopt?: AdoptChoice | undefined | null): MigrationReport
   /**
-   * Sign what a store written by 0.1.x holds. An interrupted run is finished by the next.
-   * Run it again to adopt records left out before.
+   * Encrypt a plain store and sign what it holds, keeping an encrypted backup of it as it
+   * was. It can be stopped anywhere and run again. Run it again to adopt records left out.
    */
   migrate(oldKeys?: Array<Buffer> | undefined | null, adopt?: AdoptChoice | undefined | null): MigrationReport
   /**

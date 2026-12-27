@@ -1,11 +1,11 @@
 // A memory saved from the command line and one saved over MCP both verify with `icarus verify`,
-// and changing a stored byte makes it fail with exit code 2.
+// neither can be read from the files, and changing a stored byte makes it fail with exit code 2.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
 import { initTestKeys } from '../helpers/test-keys.mjs';
@@ -41,11 +41,11 @@ async function mcpSave(home, args) {
   }
 }
 
-function textFiles(dir, out = []) {
+function files(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const p = join(dir, entry.name);
-    if (entry.isDirectory()) textFiles(p, out);
-    else if (entry.name === 'shard.txt') out.push(p);
+    if (entry.isDirectory()) files(p, out);
+    else out.push(p);
   }
   return out;
 }
@@ -66,16 +66,25 @@ test('command line and MCP saves verify, and a changed byte fails with exit code
     assert.equal(cli(home, ['verify', '0', '--org', 's']).status, 0);
 
     assert.equal(cli(home, ['daemon', 'stop']).status, 0);
-    const file = textFiles(join(home, 'data')).find((p) => readFileSync(p).includes('MARKER-CLI'));
-    assert.ok(file && existsSync(file));
-    const bytes = readFileSync(file);
-    bytes[bytes.indexOf('MARKER-CLI')] ^= 1;
-    writeFileSync(file, bytes);
+    // Nothing that was saved can be read from the files.
+    const stored = files(join(home, 'data'));
+    assert.ok(stored.every((p) => !readFileSync(p).includes('MARKER-CLI') && !readFileSync(p).includes('synthetic MCP memory')));
 
-    const broken = cli(home, ['verify', '--org', 's']);
-    assert.equal(broken.status, 2, broken.stdout + broken.stderr);
-    assert.match(broken.stdout, /did NOT verify/);
-    assert.equal(cli(home, ['verify', '0', '--org', 's']).status, 2);
+    // One changed byte in any of the encrypted files, the memories among them, is caught.
+    const sealed = stored.filter((p) => p.includes(`${sep}sealed${sep}`));
+    assert.ok(sealed.length >= 2, stored.join('\n'));
+    for (const file of sealed) {
+      const bytes = readFileSync(file);
+      const changed = Buffer.from(bytes);
+      changed[changed.length >> 1] ^= 1;
+      writeFileSync(file, changed);
+      const broken = cli(home, ['verify', '--org', 's']);
+      assert.equal(broken.status, 2, `${file}: ${broken.stdout}${broken.stderr}`);
+      assert.match(broken.stdout + broken.stderr, /did NOT verify|altered|tampered/i, file);
+      assert.equal(cli(home, ['verify', '0', '--org', 's']).status, 2, file);
+      writeFileSync(file, bytes);
+    }
+    assert.equal(cli(home, ['verify', '--org', 's']).status, 0, 'put back as it was, it verifies again');
   } finally {
     cli(home, ['daemon', 'stop']);
     rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

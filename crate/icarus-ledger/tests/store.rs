@@ -15,17 +15,6 @@ use sha2::{Digest, Sha384};
 
 const DIM: usize = 4;
 const TENANT: &str = "acme";
-/// Every file of a store that holds, or vouches for, content.
-const STORE_FILES: [&str; 8] = [
-    "shard.amr",
-    "shard.vec",
-    "shard.txt",
-    "shard.edg",
-    "shard.ledger",
-    "shard.wal",
-    "audit.log",
-    "audit.checkpoints",
-];
 
 struct World {
     root: tempfile::TempDir,
@@ -93,7 +82,13 @@ impl World {
         self.open_as(TENANT)
     }
     fn open_as(&self, tenant: &str) -> SignedShard {
-        SignedShard::open(&self.data(), tenant, DIM, self.keys()).unwrap()
+        SignedShard::open(&self.data(), tenant, DIM, self.keys(), &mut self.vault()).unwrap()
+    }
+    /// The data files of an encrypted store, opened behind the ledger's back: what somebody
+    /// who holds the data key but no signing key can do.
+    fn raw(&self, tenant: &str) -> Shard {
+        let key = self.vault().existing_data_key(tenant).unwrap().unwrap();
+        Shard::open_sealed(&self.data(), tenant, DIM, &key, None).unwrap()
     }
 }
 
@@ -118,25 +113,42 @@ fn observe(store: &mut Shard) -> BTreeMap<u32, Option<SlotImage>> {
 }
 
 fn seen(world: &World) -> BTreeMap<u32, Option<SlotImage>> {
-    observe(&mut Shard::open(&world.data(), TENANT, DIM).unwrap())
+    observe(&mut world.raw(TENANT))
 }
 
+/// Every file of a store, by its path inside the store's folder.
 fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    STORE_FILES
-        .iter()
-        .filter_map(|name| Some((name.to_string(), fs::read(dir.join(name)).ok()?)))
-        .collect()
+    let mut files = BTreeMap::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.file_name().is_some_and(|n| n != "shard.lock") {
+                let name = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                files.insert(name, fs::read(path).unwrap());
+            }
+        }
+    }
+    files
 }
 
 fn restore(dir: &Path, files: &BTreeMap<String, Vec<u8>>) {
-    let _ = fs::remove_file(dir.join("shard.mnsw"));
-    for name in STORE_FILES {
+    for name in snapshot(dir).keys() {
         if !files.contains_key(name) {
-            let _ = fs::remove_file(dir.join(name));
+            fs::remove_file(dir.join(name)).unwrap();
         }
     }
     for (name, bytes) in files {
-        fs::write(dir.join(name), bytes).unwrap();
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
     }
 }
 
@@ -283,7 +295,7 @@ fn a_change_to_any_signed_part_is_reported_and_never_signed_over() {
         restore(&world.dir(TENANT), &good);
         // Going back to the good copy is a rollback, which is not what is tested here.
         world.forget_anchor();
-        let mut raw = Shard::open(&world.data(), TENANT, DIM).unwrap();
+        let mut raw = world.raw(TENANT);
         let mut image = original[&0].clone().unwrap();
         change(&mut image);
         raw.segment().apply(0, &image).unwrap();
@@ -323,26 +335,31 @@ fn no_single_byte_change_goes_unnoticed() {
     let good = snapshot(&dir);
     let original = seen(&world);
 
+    let mut vault = world.vault();
     let mut tried = 0;
     let mut silent = Vec::new();
+    // Trying every byte takes minutes, so by default long runs that all take the same path
+    // (the padding after a header, the body of a signature, the middle of a ciphertext) are
+    // sampled; `ICARUS_EXHAUSTIVE=1` tries every byte.
+    let exhaustive = std::env::var_os("ICARUS_EXHAUSTIVE").is_some();
     for (name, bytes) in &good {
+        let sealed = name.starts_with("sealed/");
         let last_used = bytes.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
-        // Every byte up to the last used one, then a sample of the unused space behind it.
-        // Trying each of them takes minutes, so by default long runs that all take the same
-        // path (the padding after the engine header, the body of the signatures) are sampled;
-        // `ICARUS_EXHAUSTIVE=1` tries every byte.
-        let exhaustive = std::env::var_os("ICARUS_EXHAUSTIVE").is_some();
-        let dense = |at: &usize| {
-            exhaustive
-                || match name.as_str() {
-                    "shard.amr" => *at < 64 || *at >= 4096,
-                    "shard.ledger" | "audit.log" => *at < 512 || *at % 13 == 0,
-                    _ => true,
-                }
+        let offsets: Vec<usize> = if exhaustive {
+            (0..bytes.len()).collect()
+        } else if sealed {
+            // The whole header, the tag at the end, and a sample of what lies between.
+            (0..bytes.len())
+                .filter(|&at| at < 96 || at + 32 >= bytes.len() || at % 4999 == 0)
+                .collect()
+        } else {
+            // Every byte up to the last used one, then a sample of the unused space behind it.
+            let logged = matches!(name.as_str(), "shard.ledger" | "audit.log");
+            (0..last_used)
+                .filter(|&at| !logged || at < 512 || at % 13 == 0 || at % 97 == 0)
+                .chain((last_used..bytes.len()).step_by(4093))
+                .collect()
         };
-        let offsets = (0..last_used)
-            .filter(|at| dense(at) || *at % 97 == 0)
-            .chain((last_used..bytes.len()).step_by(4093));
         for at in offsets {
             tried += 1;
             let mut altered = bytes.clone();
@@ -350,7 +367,9 @@ fn no_single_byte_change_goes_unnoticed() {
             restore(&dir, &good);
             fs::write(dir.join(name), &altered).unwrap();
 
-            let Ok(mut store) = SignedShard::open(&world.data(), TENANT, DIM, world.keys()) else {
+            let Ok(mut store) =
+                SignedShard::open(&world.data(), TENANT, DIM, world.keys(), &mut vault)
+            else {
                 continue;
             };
             let reported = store.verify_all().map_or(true, |r| !r.ok());
@@ -358,11 +377,18 @@ fn no_single_byte_change_goes_unnoticed() {
             if reported {
                 continue;
             }
-            if seen(&world) != original {
+            // A sealed file has no byte that may change: it is authenticated as a whole.
+            if sealed || seen(&world) != original {
                 silent.push(format!("{name} byte {at}"));
             }
         }
     }
+    assert!(
+        good.keys()
+            .any(|name| name.starts_with("sealed/") && name != "sealed/index"),
+        "no chunk was tried: {:?}",
+        good.keys()
+    );
     assert!(tried > 500, "only {tried} bytes tried");
     assert!(silent.is_empty(), "unnoticed: {silent:?}");
 }
@@ -378,8 +404,26 @@ fn signatures_do_not_move_between_tenants_or_slots() {
     }
     let theirs = snapshot(&world.dir("other"));
 
-    // One tenant's whole store under another tenant's name.
+    // One tenant's whole store under another tenant's name: it does not open, and nothing
+    // is written into it.
+    let ours = snapshot(&world.dir(TENANT));
     restore(&world.dir(TENANT), &theirs);
+    assert!(SignedShard::open(&world.data(), TENANT, DIM, world.keys(), &mut vault).is_err());
+    assert_eq!(snapshot(&world.dir(TENANT)), theirs);
+
+    // Their logs beside our data: the ledger itself says whose it is.
+    restore(&world.dir(TENANT), &ours);
+    for name in [
+        "shard.ledger",
+        "shard.wal",
+        "audit.log",
+        "audit.checkpoints",
+    ] {
+        match theirs.get(name) {
+            Some(bytes) => fs::write(world.dir(TENANT).join(name), bytes).unwrap(),
+            None => drop(fs::remove_file(world.dir(TENANT).join(name))),
+        }
+    }
     let mut store = world.open();
     let report = store.verify_all().unwrap();
     assert!(report.store_error.unwrap().contains("another tenant"));
@@ -387,7 +431,7 @@ fn signatures_do_not_move_between_tenants_or_slots() {
     drop(store);
 
     // One slot's content under another slot's signature.
-    let mut raw = Shard::open(&world.data(), "other", DIM).unwrap();
+    let mut raw = world.raw("other");
     let first = raw.segment().image(0).unwrap();
     let second = raw.segment().image(1).unwrap();
     raw.segment().apply(0, &second).unwrap();
@@ -413,7 +457,7 @@ fn a_deleted_record_cannot_come_back_and_a_record_cannot_be_dropped() {
     let mut raw_image = None;
     {
         drop(store);
-        let mut raw = Shard::open(&world.data(), TENANT, DIM).unwrap();
+        let mut raw = world.raw(TENANT);
         raw_image.replace(raw.segment().image(1).unwrap());
     }
     let mut store = world.open();
@@ -422,7 +466,7 @@ fn a_deleted_record_cannot_come_back_and_a_record_cannot_be_dropped() {
     let good = snapshot(&world.dir(TENANT));
 
     // Put the deleted content back.
-    let mut raw = Shard::open(&world.data(), TENANT, DIM).unwrap();
+    let mut raw = world.raw(TENANT);
     raw.segment().apply(1, &raw_image.unwrap()).unwrap();
     drop(raw);
     let mut store = world.open();
@@ -434,7 +478,7 @@ fn a_deleted_record_cannot_come_back_and_a_record_cannot_be_dropped() {
 
     // Delete a record behind the ledger's back.
     restore(&world.dir(TENANT), &good);
-    let mut raw = Shard::open(&world.data(), TENANT, DIM).unwrap();
+    let mut raw = world.raw(TENANT);
     raw.segment().delete(0).unwrap();
     drop(raw);
     let mut store = world.open();
@@ -451,7 +495,7 @@ fn a_deleted_record_cannot_come_back_and_a_record_cannot_be_dropped() {
 
     // Add a record behind the ledger's back.
     restore(&world.dir(TENANT), &good);
-    let mut raw = Shard::open(&world.data(), TENANT, DIM).unwrap();
+    let mut raw = world.raw(TENANT);
     raw.segment().insert(mem("planted", 7.0)).unwrap();
     drop(raw);
     let mut store = world.open();
@@ -505,25 +549,24 @@ fn a_damaged_ledger_stops_writes_and_is_left_as_it_is() {
     assert!(store.insert(&mut vault, mem("x", 1.0)).is_err());
     drop(store);
 
-    // With the audit log gone as well it looks like one, and the anchor says otherwise.
+    // With the audit log gone as well it still is not one: it is encrypted, which no store
+    // of an earlier ICARUS is. With an anchor and without, nothing is written.
     fs::remove_file(dir.join("audit.log")).unwrap();
-    let mut store = world.open();
-    let report = store.verify_all().unwrap();
-    assert!(report.legacy && !report.ok());
-    assert!(matches!(report.rollback, AnchorStatus::RolledBack(_)));
-    assert!(matches!(
-        store.insert(&mut vault, mem("x", 1.0)),
-        Err(Error::RolledBack(_))
-    ));
-    drop(store);
-
-    // Without an anchor it is taken for one, and stays read-only.
-    world.forget_anchor();
-    let mut store = world.open();
-    assert!(matches!(
-        store.insert(&mut vault, mem("x", 1.0)),
-        Err(Error::NeedsMigration)
-    ));
+    for anchored in [true, false] {
+        if !anchored {
+            world.forget_anchor();
+        }
+        let mut store = world.open();
+        let report = store.verify_all().unwrap();
+        assert!(!report.legacy && !report.ok(), "{report:?}");
+        assert!(report.store_error.is_some(), "{report:?}");
+        assert!(matches!(
+            store.insert(&mut vault, mem("x", 1.0)),
+            Err(Error::StoreTampered(_))
+        ));
+        assert!(store.anchor_accept(&mut vault).is_err());
+        assert!(!dir.join("shard.ledger").exists());
+    }
 }
 
 #[test]
@@ -533,6 +576,7 @@ fn a_store_from_0_1_x_is_readable_and_not_writable() {
     let mut old = Shard::open(&world.data(), TENANT, DIM).unwrap();
     old.segment().insert(mem("from before", 1.0)).unwrap();
     drop(old);
+    let before = snapshot(&world.dir(TENANT));
 
     let mut store = world.open();
     assert_eq!(store.get(0).unwrap().text, "from before");
@@ -548,7 +592,7 @@ fn a_store_from_0_1_x_is_readable_and_not_writable() {
         Err(Error::NeedsMigration)
     ));
     drop(store);
-    assert!(!world.dir(TENANT).join("shard.ledger").exists());
+    assert_eq!(snapshot(&world.dir(TENANT)), before);
 }
 
 #[test]
@@ -612,7 +656,7 @@ fn crash_child() {
         pin: None,
         anchors: AnchorPlace::Folder(root.join("anchors")),
     };
-    let mut store = SignedShard::open(&root.join("data"), TENANT, DIM, keys).unwrap();
+    let mut store = SignedShard::open(&root.join("data"), TENANT, DIM, keys, &mut vault).unwrap();
     match std::env::var("ICARUS_TEST_OP").unwrap().as_str() {
         "insert" => drop(store.insert(&mut vault, mem("new record", 9.0)).unwrap()),
         "rewrite" => store.rewrite_text(&mut vault, 0, "new text").unwrap(),
@@ -643,7 +687,13 @@ fn crash(world: &World, op: &str, point: &str) -> bool {
         .env("ICARUS_CRASH_AT", point)
         .output()
         .unwrap();
-    !output.status.success()
+    let code = output.status.code();
+    assert!(
+        matches!(code, Some(0 | 86)),
+        "{op} at {point}: {code:?}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    code == Some(86)
 }
 
 #[test]
@@ -680,6 +730,9 @@ fn a_crash_at_any_step_leaves_the_write_whole_or_absent() {
             "checkpoint-engine-flushed",
             "checkpoint-ledger-synced",
             "checkpoint-wal-tmp",
+            "seal-chunks-written",
+            "seal-index-staged",
+            "seal-committed",
         ];
         if op == "update" {
             points.push("mid-apply");
@@ -779,14 +832,13 @@ fn a_crash_at_any_step_of_a_compaction_loses_nothing() {
     let start = snapshot(&dir);
     let anchors = world.saved_anchors();
     let before = seen(&world);
+    // An encrypted segment is rewritten in memory and committed by one flush: these are the
+    // steps of that flush, and the one in the middle of moving the slots.
     for point in [
-        "compact-staged-text",
-        "compact-staged",
-        "compact-committed",
         "compact-mid-apply",
-        "compact-slots-moved",
-        "compact-text-replaced",
-        "compact-edges-replaced",
+        "seal-chunks-written",
+        "seal-index-staged",
+        "seal-committed",
     ] {
         restore(&dir, &start);
         world.put_anchors(&anchors);
@@ -1145,6 +1197,29 @@ fn a_checkpoint_shows_that_the_log_was_cut_without_any_anchor() {
     assert!(store.insert(&mut vault, mem("x", 1.0)).is_err());
     drop(store);
 
+    // One byte anywhere in the file, the last frame included, is tampering: the file is never
+    // appended to, so no part of it is an unfinished write.
+    restore(&dir, &newest);
+    let whole = &newest["audit.checkpoints"];
+    for at in [
+        0,
+        whole.len() / 3,
+        whole.len() / 2,
+        whole.len() - 40,
+        whole.len() - 1,
+    ] {
+        let mut altered = whole.clone();
+        altered[at] ^= 1;
+        fs::write(dir.join("audit.checkpoints"), &altered).unwrap();
+        let mut store = world.open();
+        let report = store.verify_all().unwrap();
+        assert!(!report.ok(), "byte {at}: {report:?}");
+        assert!(
+            store.insert(&mut vault, mem("x", 1.0)).is_err(),
+            "byte {at}"
+        );
+    }
+
     restore(&dir, &newest);
     let (header, mut all) = frames(&newest["audit.checkpoints"]);
     all[0] = reframed(&all[0], |b| *b.last_mut().unwrap() ^= 1);
@@ -1186,4 +1261,56 @@ fn only_a_known_source_is_written_to_the_log() {
     );
     assert!(log[2].changes[0].deleted);
     assert_eq!(store.audit_entries(3, 10).unwrap().len(), 1);
+}
+
+// --- encryption at rest -----------------------------------------------------------------------
+
+#[test]
+fn no_file_of_a_store_holds_what_was_stored() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    // Nothing in it repeats, so compression leaves it readable where it is not encrypted.
+    let marker = "qzv8-Hj3k.Wm5x_Lr2n:Tb7y";
+    let vector = [0.123_456_7_f32, -7.654_321, 0.000_987_6, 41.5];
+    let raw: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+    store
+        .insert(&mut vault, MemoryInput::new(marker, vector.to_vec()))
+        .unwrap();
+    let clean = |when: &str| {
+        for (name, bytes) in snapshot(&world.dir(TENANT)) {
+            for (what, needle) in [("text", marker.as_bytes()), ("vector", raw.as_slice())] {
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle),
+                    "{when}: {name} holds the {what}"
+                );
+            }
+        }
+    };
+    // While the write is only in the log, after it reached the engine, and after closing.
+    clean("written");
+    store.flush().unwrap();
+    clean("flushed");
+    store.compact().unwrap();
+    drop(store);
+    clean("closed");
+    assert_eq!(world.open().get(0).unwrap().text, marker);
+}
+
+#[test]
+fn the_key_of_another_vault_opens_nothing_and_writes_nothing() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    populate(&mut store, &mut vault);
+    drop(store);
+    let before = snapshot(&world.dir(TENANT));
+    let other = World::new();
+    let mut theirs = other.vault();
+    // A vault with no key for this tenant, then one that has a key of its own.
+    for _ in 0..2 {
+        assert!(SignedShard::open(&world.data(), TENANT, DIM, world.keys(), &mut theirs).is_err());
+        assert_eq!(snapshot(&world.dir(TENANT)), before);
+        theirs.data_key(TENANT).unwrap();
+    }
 }

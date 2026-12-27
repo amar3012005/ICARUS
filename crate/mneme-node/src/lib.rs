@@ -859,7 +859,7 @@ pub struct AdoptChoice {
     pub slots: Option<Vec<u32>>,
 }
 
-/// What a migration from 0.1.x signed, or would sign.
+/// What a migration signed, or would sign.
 #[napi(object)]
 pub struct MigrationReport {
     /// Records whose 0.1.x signature verified.
@@ -877,6 +877,10 @@ pub struct MigrationReport {
     /// Signed by 0.1.x with another text than they hold now: left unsigned and held back.
     pub superseded: Vec<u32>,
     pub unreadable: Vec<SlotFailure>,
+    /// The encrypted copy of the store as it was, when this run encrypted it.
+    pub backup: Option<String>,
+    /// The git repository a plain store lies in: what was committed there stays readable.
+    pub git_repository: Option<String>,
 }
 
 impl From<icarus_ledger::Migration> for MigrationReport {
@@ -894,6 +898,8 @@ impl From<icarus_ledger::Migration> for MigrationReport {
                 .into_iter()
                 .map(|(slot_id, reason)| SlotFailure { slot_id, reason })
                 .collect(),
+            backup: m.backup.map(|p| p.display().to_string()),
+            git_repository: m.git_repository.map(|p| p.display().to_string()),
         }
     }
 }
@@ -934,6 +940,8 @@ pub struct StoreCheck {
     pub store_error: Option<String>,
     /// Written by 0.1.x: readable, not writable until migrated.
     pub legacy: bool,
+    /// The store's files are encrypted.
+    pub encrypted: bool,
     /// The audit log checked against the store; absent for a store without one.
     pub audit: Option<AuditCheck>,
     pub rollback: RollbackCheck,
@@ -1006,6 +1014,25 @@ fn reason<E: std::fmt::Display>(e: E) -> Error {
     Error::from_reason(e.to_string())
 }
 
+/// Write the plain store an encrypted backup holds into the empty folder `into`, and return
+/// its tenant. The vault must be the one the backup was made with.
+#[napi]
+pub fn restore_backup(
+    backup: String,
+    into: String,
+    vault: Option<&vault::KeyVault>,
+) -> Result<String> {
+    let into = PathBuf::from(into);
+    let mut signer: Box<dyn RecordSigner> = match vault {
+        Some(vault) => Box::new(vault.shared()),
+        None => Box::new(EnvSigner::new(
+            KeyLocation::from_env().map_err(reason)?,
+            &into,
+        )),
+    };
+    icarus_ledger::restore_backup(signer.as_mut(), &PathBuf::from(backup), &into).map_err(reason)
+}
+
 /// A per-org mneme store (wraps one `.amr` shard). Every write is signed before it is
 /// committed; there is no way to write through this class without the tenant's signing key.
 ///
@@ -1024,15 +1051,24 @@ pub struct MnemeStore {
 impl MnemeStore {
     /// Open (or create) the shard for `org_id` under `data_root` with embedding dimension `dim`.
     /// Builds the id→slot index with one mmap scan of live slots.
+    ///
+    /// The store is encrypted, so opening it needs the vault: pass the opened one, or one is
+    /// opened from the environment (ICARUS_PASSPHRASE, key file or OS key store).
     #[napi(factory)]
-    pub fn open(data_root: String, org_id: String, dim: u32) -> Result<Self> {
+    pub fn open(
+        data_root: String,
+        org_id: String,
+        dim: u32,
+        vault: Option<&vault::KeyVault>,
+    ) -> Result<Self> {
         let data_root = PathBuf::from(data_root);
         let keys = KeyLocation::from_env().map_err(reason)?;
-        // Until a vault is attached, one is opened on the first write from the environment
-        // (ICARUS_PASSPHRASE, key file or OS key store). Reading needs no secret.
-        let signer = Box::new(EnvSigner::new(keys.clone(), &data_root));
-        let mut shard =
-            SignedShard::open(&data_root, &org_id, dim as usize, keys).map_err(reason)?;
+        let mut signer: Box<dyn RecordSigner> = match vault {
+            Some(vault) => Box::new(vault.shared()),
+            None => Box::new(EnvSigner::new(keys.clone(), &data_root)),
+        };
+        let mut shard = SignedShard::open(&data_root, &org_id, dim as usize, keys, signer.as_mut())
+            .map_err(reason)?;
         shard.set_source("node").map_err(reason)?;
         let mut store = MnemeStore {
             shard,
@@ -1134,13 +1170,19 @@ impl MnemeStore {
         self.shard.is_legacy()
     }
 
-    /// True when a migration was started and did not finish.
+    /// True for a store that is not encrypted: it opens for reading only until `migrate()`.
     #[napi]
-    pub fn is_migrating(&self) -> bool {
-        self.shard.is_migrating()
+    pub fn needs_migration(&self) -> bool {
+        self.shard.needs_migration()
     }
 
-    /// What `migrate()` would sign. Nothing is written. `old_keys` are 0.1.x public keys
+    /// True when the store's files are encrypted.
+    #[napi]
+    pub fn is_encrypted(&self) -> bool {
+        self.shard.is_sealed()
+    }
+
+    /// What `migrate()` would do. Nothing is written. `old_keys` are 0.1.x public keys
     /// (the file `ml-dsa-pk`) beside the one the key vault holds.
     #[napi]
     pub fn plan_migration(
@@ -1156,8 +1198,8 @@ impl MnemeStore {
             .into())
     }
 
-    /// Sign what a store written by 0.1.x holds. An interrupted run is finished by the next.
-    /// Run it again to adopt records left out before.
+    /// Encrypt a plain store and sign what it holds, keeping an encrypted backup of it as it
+    /// was. It can be stopped anywhere and run again. Run it again to adopt records left out.
     #[napi]
     pub fn migrate(
         &mut self,
@@ -1270,6 +1312,7 @@ impl MnemeStore {
                 .collect(),
             store_error: report.store_error,
             legacy: report.legacy,
+            encrypted: report.encrypted,
             audit: report.audit.map(|a| AuditCheck {
                 entries: a.entries as f64,
                 checkpointed: a.checkpointed as f64,

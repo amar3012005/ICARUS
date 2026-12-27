@@ -8,9 +8,12 @@
 //! [`vault`] holds every secret key: wrapped on disk, unwrapped only in this process's memory,
 //! and never handed to a caller as bytes.
 //!
+//! [`seal`] encrypts what a store holds, under keys derived from the tenant's data key.
+//!
 //! These crates have not had an independent security audit, and passing vectors is not FIPS
 //! validation.
 #![forbid(unsafe_code)]
 
+pub mod seal;
 pub mod sig;
 pub mod vault;

@@ -63,9 +63,27 @@ test('a running daemon signs only for a caller that presents the passphrase', as
     assert.equal(again.status, 0, again.out);
     assert.equal(Number(readFileSync(join(home, 'daemon.pid'), 'utf8')), pid, 'same daemon throughout');
 
-    // Reading and checking need no passphrase. A check reads what is on disk, so it stops the daemon
-    // first: ask for it only after the pid has been compared.
-    const check = await cli(home, ['verify', '--org', 'p']);
+    // The store is encrypted, so reading needs the passphrase too: a daemon that has the store
+    // open must not answer a caller that does not present it.
+    const unread = await cli(home, ['recall', 'synthetic memory', '--org', 'p']);
+    assert.notEqual(unread.status, 0, unread.out);
+    assert.match(unread.out, /ICARUS_VAULT_LOCKED/);
+    assert.doesNotMatch(unread.out, /synthetic first memory/);
+    const guessed = await cli(home, ['recall', 'synthetic memory', '--org', 'p'], { ICARUS_PASSPHRASE: 'not the passphrase at all' });
+    assert.notEqual(guessed.status, 0, guessed.out);
+    assert.match(guessed.out, /ICARUS_VAULT_WRONG_SECRET/);
+    assert.doesNotMatch(guessed.out, /synthetic first memory/);
+    const read = await cli(home, ['recall', 'synthetic memory', '--org', 'p'], { ICARUS_PASSPHRASE: PASSPHRASE });
+    assert.equal(read.status, 0, read.out);
+    assert.match(read.out, /synthetic first memory/);
+    assert.equal(Number(readFileSync(join(home, 'daemon.pid'), 'utf8')), pid, 'reading went through the same daemon');
+
+    // A check reads what is on disk, so it stops the daemon first: ask for it only after the pid
+    // has been compared.
+    const blind = await cli(home, ['verify', '--org', 'p']);
+    assert.notEqual(blind.status, 0, blind.out);
+    assert.match(blind.out, /ICARUS_VAULT_LOCKED/);
+    const check = await cli(home, ['verify', '--org', 'p'], { ICARUS_PASSPHRASE: PASSPHRASE });
     assert.equal(check.status, 0, check.out);
     assert.equal(verified(check.out), 2, check.out);
 

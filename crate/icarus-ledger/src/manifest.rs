@@ -488,21 +488,24 @@ impl SignedShard {
             ));
         }
         match &self.state {
-            State::Ready => {}
-            // There is no log to write the decision into yet: the anchor's claim is dropped,
-            // and migrating the store writes the first one.
-            State::Legacy => {
+            State::Damaged(reason) => {
+                return Err(tampered(format!("{reason}; nothing was written")))
+            }
+            State::Ready if self.is_sealed() => {}
+            State::Absent if self.is_sealed() => {
+                self.create()?;
+                self.state = State::Ready;
+            }
+            // Nothing is written into a store that is not encrypted: the anchor's claim is
+            // dropped, and migrating the store writes a new one.
+            State::Ready | State::Legacy | State::Absent => {
+                if self.state == State::Absent {
+                    self.state = State::Legacy;
+                }
                 self.anchor.remove()?;
                 self.anchored = Ok(None);
                 self.judge_anchor();
                 return Ok(());
-            }
-            State::Damaged(reason) => {
-                return Err(tampered(format!("{reason}; nothing was written")))
-            }
-            State::Absent => {
-                self.create()?;
-                self.state = State::Ready;
             }
         }
         let epoch = self.epoch;
@@ -563,19 +566,16 @@ impl SignedShard {
             )));
         }
         let frame = audit::checkpoint_frame(&stored.message, &stored.key_id, &stored.signature);
-        let path = self.path(files::CHECKPOINTS);
+        // The file is replaced, never appended to: it is whole or it was altered.
         let (_, valid) = self.stored_checkpoints()?;
-        if valid == 0 {
-            let mut bytes = files::log_header(files::CHECKPOINT_MAGIC, &self.store, self.tenant());
-            bytes.extend_from_slice(&frame);
-            files::write_new(&self.path(files::CHECKPOINTS_NEW), &bytes)?;
-            files::replace(self.dir(), files::CHECKPOINTS_NEW, files::CHECKPOINTS)?;
+        let mut bytes = if valid == 0 {
+            files::log_header(files::CHECKPOINT_MAGIC, &self.store, self.tenant())
         } else {
-            let mut file = files::open_append(&path)?;
-            file.set_len(valid as u64)?;
-            file.write_all(&frame)?;
-            file.sync_data()?;
-        }
+            files::read_all(&self.path(files::CHECKPOINTS))?
+        };
+        bytes.extend_from_slice(&frame);
+        files::write_new(&self.path(files::CHECKPOINTS_NEW), &bytes)?;
+        files::replace(self.dir(), files::CHECKPOINTS_NEW, files::CHECKPOINTS)?;
         self.checkpointed = self.epoch;
         Ok(())
     }

@@ -19,11 +19,13 @@ Every memory ICARUS writes is signed by default, on both managed and self-host d
 | Surface | Post-quantum mechanism | Standard |
 |:--|:--|:--|
 | Memory writes | ML-DSA-65 signature per memory, on by default | FIPS 204 (lattice) |
+| At rest | Store files, write log and backups sealed with AES-256-GCM-SIV | RFC 8452, 256-bit keys |
 | Transport | Hybrid X25519 + ML-KEM-768 key exchange | FIPS 203 (lattice KEM) |
 | Audit trail | Hash-chained, append-only, SLH-DSA-SHA2-256s checkpoints | FIPS 205 (hash-based) |
 | Verification | Public endpoints: `/api/security/pqc` · `/verify-memory` · `/audit-verify` | — |
 
 - **Keys.** Secret keys are stored only encrypted, never in the database.
+- **At rest.** No file of a store holds readable memory content ([what stays visible](SECURITY.md#encryption-at-rest)).
 
 ### Keys: run `icarus init` once
 
@@ -37,7 +39,7 @@ icarus audit log --org acme      # who wrote what, when
 icarus anchor export --org acme --out acme-anchor.json   # keep it away from this machine
 ```
 
-Nothing can be saved before `icarus init`; keys are never made silently. The vault lives in
+Nothing can be saved or read before `icarus init`; keys are never made silently. The vault lives in
 `~/.icarus/keys` and is protected by one of:
 
 | Source | Where the protecting key is | Unattended (MCP server, daemon, CI) |
@@ -48,10 +50,11 @@ Nothing can be saved before `icarus init`; keys are never made silently. The vau
 
 Keep the root fingerprint somewhere else and set `ICARUS_ROOT_FINGERPRINT` to it: a vault that was
 swapped for another one is then refused. Without that pin a swapped vault is not detected.
-If the passphrase or key is lost, existing signatures still verify, but nothing new can be signed.
+**If the passphrase or key is lost, the memories cannot be read again.** Reading needs the key as well
+as writing.
 
-**Coming from 0.1.x?** Your store stays readable, and accepts writes again after a one-time
-migration:
+**Coming from 0.1.x?** Your store opens again after a one-time migration, which signs and encrypts
+it and keeps an encrypted backup of what was there:
 
 ```bash
 icarus init                                  # once

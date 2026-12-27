@@ -9,23 +9,35 @@
 //!                   blocks appended on insert, pread+decompressed on read.
 //!   `<name>.compaction` — present only while a compaction is being carried out.
 //!
+//! An encrypted shard has none of these files: the same four regions are sealed under
+//! `sealed/` (see `sealed.rs`) and held decrypted in anonymous memory while the segment is
+//! open. [`Segment::create_sealed`] and [`Segment::open_sealed`] make and read that form.
+//!
 //! SAFETY: both mmaps are `unsafe` (mutating a mapped file is UB if done out from under the
 //! map). `Segment` owns the files and the maps together and is the sole writer; growth flushes
 //! then remaps. Callers get only checked typed views.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use icarus_crypto::seal::StoreKey;
 use memmap2::{Mmap, MmapMut};
 use mseg_format::{
     read_text, FileHeader, MsegError, Result, SlotHeader, TextRef, FILE_HEADER_SIZE,
     MAX_TEXT_BYTES, SLOT_REGION_OFFSET, SLOT_SIZE,
 };
 use zerocopy::{FromBytes, IntoBytes};
+use zeroize::Zeroizing;
 
 mod compaction;
+mod sealed;
+mod secret;
+mod store;
+
+use sealed::{Region, Sealed};
+use store::{FileStore, Store};
 
 /// Slots the segment is grown by when capacity is exceeded (amortizes remap cost).
 const GROW_SLOTS: usize = 4096;
@@ -45,24 +57,26 @@ pub struct ReadOnlyRecord {
     pub text: String,
 }
 
-/// An mmap-backed `.mseg` segment plus its `.vec` and `.txt` companions.
+/// A segment: the slot array, the vectors, the text and the typed edges of one shard.
 pub struct Segment {
     dir: PathBuf,
     name: String,
     dim: usize,
-    mseg_file: File,
-    mmap: MmapMut, // [header | pad | slot array]
-    vec_file: File,
-    vec_mmap: MmapMut, // parallel f32 vectors, entry i = slot i
-    txt_file: File,    // append-only text region
+    store: Store,
     txt_len: u64,
-    edg_file: File, // append-only typed-edge overflow region (memory-engine layer)
     edg_len: u64,
-    capacity: usize,                          // slots the current maps can hold
+    capacity: usize,                          // slots the store can hold
     hnsw: Option<crate::index::AsyncIndexer>, // optional async HNSW overlay (P3)
-    pq_cache: Option<mpq::PqCodebook>, // lazily-loaded `.mpq` codebook (P4 ADC recall — pq.rs/crud.rs)
+    pq_cache: Option<mpq::PqCodebook>, // lazily-loaded codebook (P4 ADC recall — pq.rs/crud.rs)
     /// A committed compaction is not finished: slots and files may disagree.
     interrupted: bool,
+    /// [`Segment::close`] has run.
+    closed: bool,
+}
+
+/// Is the shard in this directory encrypted?
+pub(crate) fn is_sealed_shard(dir: &Path) -> bool {
+    sealed::exists(dir)
 }
 
 /// Largest vector dimension a segment header may claim.
@@ -95,10 +109,7 @@ impl Segment {
         compaction::Files::of(dir, name).discard_all()?;
         let (mseg_path, vec_path, txt_path, edg_path) = Self::paths(dir, name);
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = unix_seconds();
 
         // .mseg: header + pad + INITIAL_SLOTS capacity, zero-filled.
         let mseg_file = OpenOptions::new()
@@ -140,25 +151,186 @@ impl Segment {
             .truncate(true)
             .open(&edg_path)?;
 
-        let mut seg = Segment {
+        let mut seg = Segment::assemble(
+            dir,
+            name,
+            dim,
+            Store::Files(FileStore {
+                mseg_file,
+                mmap,
+                vec_file,
+                vec_mmap,
+                txt_file,
+                edg_file,
+            }),
+            [0, 0],
+            INITIAL_SLOTS,
+        );
+        seg.flush()?;
+        Ok(seg)
+    }
+
+    /// Create a fresh, empty encrypted segment in `dir`, sealed with a key derived from
+    /// `data_key` for this `store` and `tenant`. Nothing in clear is written.
+    pub fn create_sealed(
+        dir: &Path,
+        name: &str,
+        dim: usize,
+        data_key: &[u8],
+        tenant: &str,
+        store: [u8; 16],
+    ) -> Result<Segment> {
+        if dim == 0 || dim > MAX_DIM {
+            return Err(MsegError::Corrupt(format!(
+                "an impossible vector dimension ({dim})"
+            )));
+        }
+        std::fs::create_dir_all(dir)?;
+        let mut sealed = Sealed::create(dir, data_key, tenant, store, dim)?;
+        sealed.resize(Region::Slots, mseg_len_for(INITIAL_SLOTS) as usize)?;
+        sealed.resize(Region::Vectors, INITIAL_SLOTS * vec_bytes(dim))?;
+        let header = FileHeader::new(dim as u32, unix_seconds());
+        sealed.write(Region::Slots, 0, header.as_bytes());
+        let mut seg = Segment::assemble(
+            dir,
+            name,
+            dim,
+            Store::Sealed(Box::new(sealed)),
+            [0, 0],
+            INITIAL_SLOTS,
+        );
+        seg.flush()?;
+        Ok(seg)
+    }
+
+    /// Open an encrypted segment. With a key other than its own this fails and writes nothing.
+    pub fn open_sealed(dir: &Path, name: &str, data_key: &[u8], tenant: &str) -> Result<Segment> {
+        let sealed = Sealed::open(dir, data_key, tenant)?;
+        let dim = sealed.dim();
+        let slots = sealed.bytes(Region::Slots);
+        if dim == 0 || dim > MAX_DIM || (slots.len() as u64) < mseg_len_for(0) {
+            return Err(MsegError::Corrupt("an impossible encrypted segment".into()));
+        }
+        let header = read_header(slots)?;
+        if !header.is_valid() || header.dim() as usize != dim {
+            return Err(MsegError::BadHeader);
+        }
+        let capacity = ((slots.len() - SLOT_REGION_OFFSET) / SLOT_SIZE)
+            .min(sealed.bytes(Region::Vectors).len() / vec_bytes(dim));
+        check_claimed(&header, capacity)?;
+        let lengths = [
+            sealed.bytes(Region::Text).len() as u64,
+            sealed.bytes(Region::Edges).len() as u64,
+        ];
+        Ok(Segment::assemble(
+            dir,
+            name,
+            dim,
+            Store::Sealed(Box::new(sealed)),
+            lengths,
+            capacity,
+        ))
+    }
+
+    fn assemble(
+        dir: &Path,
+        name: &str,
+        dim: usize,
+        store: Store,
+        [txt_len, edg_len]: [u64; 2],
+        capacity: usize,
+    ) -> Segment {
+        Segment {
             dir: dir.to_path_buf(),
             name: name.to_string(),
             dim,
-            mseg_file,
-            mmap,
-            vec_file,
-            vec_mmap,
-            txt_file,
-            txt_len: 0,
-            edg_file,
-            edg_len: 0,
-            capacity: INITIAL_SLOTS,
+            store,
+            txt_len,
+            edg_len,
+            capacity,
             hnsw: None,
             pq_cache: None,
             interrupted: false,
-        };
-        seg.flush()?;
-        Ok(seg)
+            closed: false,
+        }
+    }
+
+    /// For an encrypted segment: check that its files on disk are still what was read or
+    /// written. A plain segment is mapped from its files and has nothing to compare.
+    pub fn check_files(&self) -> Result<()> {
+        match &self.store {
+            Store::Sealed(sealed) => sealed.check_files(),
+            Store::Files(_) => Ok(()),
+        }
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        matches!(self.store, Store::Sealed(_))
+    }
+
+    /// Write an encrypted copy of this segment into the shard folder `dir`: the slots, vectors,
+    /// text and links byte for byte, and the codebook if there is one. Nothing here changes.
+    /// The search index is derived from the records and built again.
+    pub fn seal_into(
+        &self,
+        dir: &Path,
+        data_key: &[u8],
+        tenant: &str,
+        store: [u8; 16],
+    ) -> Result<()> {
+        self.check_not_interrupted()?;
+        std::fs::create_dir_all(dir)?;
+        let mut sealed = Sealed::create(dir, data_key, tenant, store, self.dim)?;
+        sealed.replace(Region::Slots, self.store.slots())?;
+        sealed.replace(Region::Vectors, self.store.vectors())?;
+        let mut text = Zeroizing::new(vec![0; self.txt_len as usize]);
+        self.store.read_text(0, &mut text)?;
+        sealed.replace(Region::Text, &text)?;
+        let mut edges = Zeroizing::new(vec![0; self.edg_len as usize]);
+        self.store.read_edges(0, &mut edges)?;
+        sealed.replace(Region::Edges, &edges)?;
+        // Codes that cannot be read are derived data: they are trained again, not carried.
+        if let Ok(codebook) = self.load_codebook() {
+            sealed.replace(
+                Region::Codebook,
+                &Zeroizing::new(mpq::to_bytes(&codebook, 0)),
+            )?;
+        }
+        sealed.flush()
+    }
+
+    fn sealed(&self) -> Option<&Sealed> {
+        match &self.store {
+            Store::Sealed(s) => Some(s),
+            Store::Files(_) => None,
+        }
+    }
+
+    /// The id of an encrypted store.
+    pub fn sealed_store_id(&self) -> Option<[u8; 16]> {
+        self.sealed().map(Sealed::store_id)
+    }
+
+    /// The key an encrypted store is sealed with, for what is written beside it.
+    pub fn store_key(&self) -> Option<&StoreKey> {
+        self.sealed().map(Sealed::store_key)
+    }
+
+    /// The secret that keys commitments to the content of an encrypted store.
+    pub fn hash_key(&self) -> Option<&[u8; 32]> {
+        self.sealed().map(Sealed::hash_key)
+    }
+
+    /// The last change the content of an encrypted store holds, as its writer recorded it.
+    pub fn sealed_epoch(&self) -> Option<u64> {
+        self.sealed().map(Sealed::epoch)
+    }
+
+    /// Record the last change the content holds. Saved with the next flush.
+    pub fn set_sealed_epoch(&mut self, epoch: u64) {
+        if let Store::Sealed(s) = &mut self.store {
+            s.set_epoch(epoch);
+        }
     }
 
     /// Open an existing segment, validating the file header.
@@ -183,6 +355,11 @@ impl Segment {
                 "header claims an impossible vector dimension ({dim})"
             )));
         }
+        if sealed::exists(dir) {
+            return Err(MsegError::Corrupt(
+                "there is both a plain and an encrypted store here; nothing was changed".into(),
+            ));
+        }
         let file_len = mmap.len() as u64;
         if file_len < mseg_len_for(0) {
             return Err(MsegError::Corrupt("mseg shorter than slot region".into()));
@@ -195,16 +372,7 @@ impl Segment {
         // hold is usable. A header claiming more than that was damaged: refuse it here rather
         // than read past the end of a map later.
         let capacity = slots_in_file.min(vec_mmap.len() / vec_bytes(dim));
-        let claimed = if hdr.format_version() < 1 {
-            hdr.slot_count()
-        } else {
-            hdr.slot_count().max(hdr.committed_count())
-        };
-        if claimed as usize > capacity {
-            return Err(MsegError::Corrupt(format!(
-                "header claims {claimed} slots but the files hold {capacity}"
-            )));
-        }
+        check_claimed(&hdr, capacity)?;
 
         let mut txt_file = OpenOptions::new().read(true).write(true).open(&txt_path)?;
         let txt_len = txt_file.seek(SeekFrom::End(0))?;
@@ -218,23 +386,21 @@ impl Segment {
             .open(&edg_path)?;
         let edg_len = edg_file.seek(SeekFrom::End(0))?;
 
-        let mut seg = Segment {
-            dir: dir.to_path_buf(),
-            name: name.to_string(),
+        let mut seg = Segment::assemble(
+            dir,
+            name,
             dim,
-            mseg_file,
-            mmap,
-            vec_file,
-            vec_mmap,
-            txt_file,
-            txt_len,
-            edg_file,
-            edg_len,
+            Store::Files(FileStore {
+                mseg_file,
+                mmap,
+                vec_file,
+                vec_mmap,
+                txt_file,
+                edg_file,
+            }),
+            [txt_len, edg_len],
             capacity,
-            hnsw: None,
-            pq_cache: None,
-            interrupted: false,
-        };
+        );
         // A committed compaction is finished first; an uncommitted one is thrown away.
         seg.finish_compaction()?;
         compaction::Files::of(dir, name).discard_staged()?;
@@ -248,7 +414,7 @@ impl Segment {
     /// The free list is reset (orphaning any tombstones freed post-checkpoint) for safety; the next
     /// `compact()` reclaims that space. live_count is recomputed by scanning the survivors.
     fn recover_if_needed(&mut self) -> Result<()> {
-        let hdr = read_header(&self.mmap)?;
+        let hdr = read_header(self.store.slots())?;
         if hdr.format_version() < 1 {
             return Ok(()); // legacy: no checkpoint, trust slot_count as-is
         }
@@ -268,8 +434,18 @@ impl Segment {
             h.set_live_count(live);
             h.set_free_list_head(mseg_format::SENTINEL_U32);
         });
-        self.mmap.flush()?;
+        self.files()?.mmap.flush()?;
         Ok(())
+    }
+
+    /// The mapped files of a plain segment.
+    fn files(&mut self) -> Result<&mut FileStore> {
+        match &mut self.store {
+            Store::Files(f) => Ok(f),
+            Store::Sealed(_) => Err(MsegError::Corrupt(
+                "an encrypted segment has no plain files".into(),
+            )),
+        }
     }
 
     pub fn dim(&self) -> usize {
@@ -297,9 +473,31 @@ impl Segment {
         self.pq_cache = Some(cb);
     }
 
+    /// Keep the PQ codebook beside the segment, or inside an encrypted one.
+    pub(crate) fn save_codebook(&mut self, codebook: &mpq::PqCodebook) -> Result<()> {
+        match &mut self.store {
+            Store::Sealed(sealed) => sealed.replace(
+                Region::Codebook,
+                &Zeroizing::new(mpq::to_bytes(codebook, 0)),
+            ),
+            Store::Files(_) => {
+                let path = self.dir.join(format!("{}.mpq", self.name));
+                mpq::save(codebook, &path, 0).map_err(|e| MsegError::Index(e.to_string()))
+            }
+        }
+    }
+
+    pub(crate) fn load_codebook(&self) -> Result<mpq::PqCodebook> {
+        let loaded = match &self.store {
+            Store::Sealed(sealed) => mpq::from_bytes(sealed.bytes(Region::Codebook)),
+            Store::Files(_) => mpq::load(&self.dir.join(format!("{}.mpq", self.name))),
+        };
+        loaded.map_err(|e| MsegError::Corrupt(format!("mpq load: {e}")))
+    }
+
     /// Read-only view of the file header.
     pub fn header(&self) -> FileHeader {
-        read_header(&self.mmap).expect("header always valid once opened")
+        read_header(self.store.slots()).expect("header always valid once opened")
     }
     pub fn slot_count(&self) -> u32 {
         self.header().slot_count()
@@ -311,11 +509,11 @@ impl Segment {
         self.header().free_list_head()
     }
 
-    /// Apply `f` to a mutable view of the header, persisting the change in the mmap.
+    /// Apply `f` to a mutable view of the header and write the change back.
     pub(crate) fn with_header_mut<R>(&mut self, f: impl FnOnce(&mut FileHeader) -> R) -> R {
-        let mut hdr = read_header(&self.mmap).expect("header valid");
+        let mut hdr = self.header();
         let r = f(&mut hdr);
-        write_header(&mut self.mmap, &hdr);
+        self.store.write_slots(0, hdr.as_bytes());
         r
     }
 
@@ -325,7 +523,7 @@ impl Segment {
             return Err(MsegError::NoSuchSlot(i as u32));
         }
         let off = SLOT_REGION_OFFSET + i * SLOT_SIZE;
-        SlotHeader::ref_from_bytes(&self.mmap[off..off + SLOT_SIZE])
+        SlotHeader::ref_from_bytes(&self.store.slots()[off..off + SLOT_SIZE])
             .copied()
             .map_err(|_| MsegError::Corrupt("slot cast failed".into()))
     }
@@ -336,25 +534,20 @@ impl Segment {
             return Err(MsegError::NoSuchSlot(i as u32));
         }
         let off = SLOT_REGION_OFFSET + i * SLOT_SIZE;
-        self.mmap[off..off + SLOT_SIZE].copy_from_slice(slot.as_bytes());
+        self.store.write_slots(off, slot.as_bytes());
         Ok(())
     }
 
-    /// Ensure the maps can hold at least `needed` slots, growing (file-extend + remap) if not.
+    /// Ensure the store can hold at least `needed` slots, growing it if not.
     pub(crate) fn ensure_capacity(&mut self, needed: usize) -> Result<()> {
         if needed <= self.capacity {
             return Ok(());
         }
         let new_cap = needed.max(self.capacity + GROW_SLOTS);
-        // grow .mseg
-        self.mmap.flush()?;
-        self.mseg_file.set_len(mseg_len_for(new_cap))?;
-        self.mmap = unsafe { MmapMut::map_mut(&self.mseg_file)? };
-        // grow .vec in lockstep
-        self.vec_mmap.flush()?;
-        self.vec_file
-            .set_len((new_cap * vec_bytes(self.dim)) as u64)?;
-        self.vec_mmap = unsafe { MmapMut::map_mut(&self.vec_file)? };
+        self.store.grow(
+            mseg_len_for(new_cap),
+            (new_cap * vec_bytes(self.dim)) as u64,
+        )?;
         self.capacity = new_cap;
         Ok(())
     }
@@ -366,7 +559,7 @@ impl Segment {
         }
         let vb = vec_bytes(self.dim);
         let off = i * vb;
-        let bytes = &self.vec_mmap[off..off + vb];
+        let bytes = &self.store.vectors()[off..off + vb];
         let mut out = Vec::with_capacity(self.dim);
         for c in 0..self.dim {
             let o = c * 4;
@@ -388,10 +581,11 @@ impl Segment {
         }
         let vb = vec_bytes(self.dim);
         let off = i * vb;
-        for (c, &x) in v.iter().enumerate() {
-            let o = off + c * 4;
-            self.vec_mmap[o..o + 4].copy_from_slice(&x.to_le_bytes());
+        let mut bytes = Zeroizing::new(Vec::with_capacity(vb));
+        for x in v {
+            bytes.extend_from_slice(&x.to_le_bytes());
         }
+        self.store.write_vectors(off, &bytes);
         Ok(())
     }
 
@@ -406,8 +600,7 @@ impl Segment {
         }
         // shift ptr to the file-global offset where we are about to append
         r.text_ptr = self.txt_len as u32;
-        self.txt_file.seek(SeekFrom::End(0))?;
-        self.txt_file.write_all(&region)?;
+        self.store.append_text(&region)?;
         self.txt_len += region.len() as u64;
         Ok(r)
     }
@@ -435,8 +628,7 @@ impl Segment {
         }
         self.check_text_ref(r)?;
         let mut buf = vec![0u8; r.text_len_lz4 as usize];
-        self.txt_file.seek(SeekFrom::Start(r.text_ptr as u64))?;
-        self.txt_file.read_exact(&mut buf)?;
+        self.store.read_text(r.text_ptr as u64, &mut buf)?;
         // read_text expects the block at offset 0 of the slice we pass.
         let local = TextRef {
             text_ptr: 0,
@@ -446,30 +638,33 @@ impl Segment {
         read_text(&buf, local)
     }
 
-    /// Flush all maps + files to disk (msync + fsync).
+    /// Make what was written durable. A plain segment syncs its files; an encrypted one seals
+    /// what changed and commits it.
     pub fn flush(&mut self) -> Result<()> {
+        let Store::Files(files) = &mut self.store else {
+            self.checkpoint_header();
+            let Store::Sealed(sealed) = &mut self.store else {
+                unreachable!("just matched");
+            };
+            return sealed.flush();
+        };
         // Crash-safe checkpoint. Ordering matters: data durable BEFORE the header records it as
         // committed, so a crash never leaves committed_count pointing at unwritten data. A crash
         // between flushes loses at most the last unflushed batch — never corruption.
         // 1) data files durable first
-        self.vec_mmap.flush()?;
-        self.txt_file.flush()?;
-        self.edg_file.flush()?;
-        self.vec_file.sync_all()?;
-        self.txt_file.sync_all()?;
-        self.edg_file.sync_all()?;
+        files.vec_mmap.flush()?;
+        files.vec_file.sync_all()?;
+        files.txt_file.sync_all()?;
+        files.edg_file.sync_all()?;
         // 2) slots durable while header.committed_count still holds the OLD value
-        self.mmap.flush()?;
-        self.mseg_file.sync_all()?;
-        // 3) advance the checkpoint to cover every now-durable slot; stamp the v1 format
-        let committed = self.header().slot_count();
-        self.with_header_mut(|h| {
-            h.set_committed_count(committed);
-            h.set_format_version(mseg_format::FORMAT_VERSION);
-        });
+        files.mmap.flush()?;
+        files.mseg_file.sync_all()?;
+        // 3) advance the checkpoint to cover every now-durable slot
+        self.checkpoint_header();
         // 4) header durable — THIS is the commit point
-        self.mmap.flush()?;
-        self.mseg_file.sync_all()?;
+        let files = self.files()?;
+        files.mmap.flush()?;
+        files.mseg_file.sync_all()?;
         // Persist the HNSW graph so a reopen loads it (ms) instead of rebuilding from scratch
         // (minutes at scale). Best-effort: a save failure must not fail the data flush.
         if let Some(ix) = &self.hnsw {
@@ -481,13 +676,44 @@ impl Segment {
         Ok(())
     }
 
+    /// Record every slot there is as committed, and stamp the current format.
+    fn checkpoint_header(&mut self) {
+        let committed = self.header().slot_count();
+        self.with_header_mut(|h| {
+            h.set_committed_count(committed);
+            h.set_format_version(mseg_format::FORMAT_VERSION);
+        });
+    }
+
+    /// Flush for the last time, while the owner still holds its lock. An encrypted segment
+    /// keeps the HNSW graph inside its sealed form, and saves it only here: it is large, and
+    /// every flush would otherwise seal all of it again.
+    pub(crate) fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        self.flush()?;
+        let failed = self.index_failures() > 0;
+        let (Store::Sealed(sealed), Some(index)) = (&mut self.store, &self.hnsw) else {
+            return Ok(());
+        };
+        if failed || sealed.has_graph() {
+            return Ok(());
+        }
+        if let Err(e) = index.save_into(|len| sealed.graph_room(len)) {
+            eprintln!("[mneme] warn: graph not saved ({e}); will rebuild on next open");
+            sealed.resize(Region::Graph, 0)?;
+        }
+        sealed.flush()
+    }
+
     /// Append raw typed-edge bytes to the `.edg` region; returns the byte offset. Append-only
     /// (old overflow blocks are orphaned on rewrite, reclaimed at compact — same as `.txt`).
     pub(crate) fn append_edge_bytes(&mut self, buf: &[u8]) -> Result<u32> {
         self.check_not_interrupted()?;
         let off = self.edg_len;
-        self.edg_file.seek(SeekFrom::End(0))?;
-        self.edg_file.write_all(buf)?;
+        self.store.append_edges(buf)?;
         self.edg_len += buf.len() as u64;
         Ok(off as u32)
     }
@@ -503,10 +729,8 @@ impl Segment {
                 len: self.edg_len as usize,
             });
         }
-        let mut f = &self.edg_file;
-        f.seek(SeekFrom::Start(ptr as u64))?;
         let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf)?;
+        self.store.read_edges(ptr as u64, &mut buf)?;
         Ok(buf)
     }
 
@@ -516,16 +740,26 @@ impl Segment {
     /// `insert` enqueues new vectors for background indexing and `recall` uses HNSW candidates.
     /// Idempotent-ish: re-enabling rebuilds the overlay from the current segment.
     pub fn enable_hnsw(&mut self) -> Result<()> {
-        // Fast path: a persisted .mnsw exists → load it (ms) instead of rebuilding the graph.
-        let mnsw_path = self.dir.join(format!("{}.mnsw", self.name));
-        if mnsw_path.exists() {
-            match crate::index::AsyncIndexer::load(&mnsw_path, self.dim) {
-                Ok(ix) => {
-                    self.hnsw = Some(ix);
-                    return Ok(());
-                }
-                Err(e) => eprintln!("[mneme] warn: .mnsw load failed ({e}); rebuilding"),
+        // Fast path: a persisted graph exists → load it (ms) instead of rebuilding it.
+        let saved = match &self.store {
+            Store::Sealed(s) if s.has_graph() => Some(crate::index::AsyncIndexer::from_bytes(
+                s.bytes(Region::Graph),
+                self.dim,
+            )),
+            Store::Sealed(_) => None,
+            Store::Files(_) => {
+                let path = self.dir.join(format!("{}.mnsw", self.name));
+                path.exists()
+                    .then(|| crate::index::AsyncIndexer::load(&path, self.dim))
             }
+        };
+        match saved {
+            Some(Ok(index)) => {
+                self.hnsw = Some(index);
+                return Ok(());
+            }
+            Some(Err(e)) => eprintln!("[mneme] warn: saved graph not loaded ({e}); rebuilding"),
+            None => {}
         }
         let n = self.slot_count() as usize;
         let indexer = crate::index::AsyncIndexer::new(self.dim, n.max(self.capacity))?;
@@ -612,6 +846,11 @@ impl Segment {
 /// exist concurrently. On a v1 shard, records after `committed_count` are intentionally ignored:
 /// they are not durable evidence and a normal mutable open would discard them during recovery.
 pub fn read_live_texts_read_only(dir: &Path, name: &str) -> Result<Vec<ReadOnlyRecord>> {
+    if sealed::exists(dir) {
+        return Err(MsegError::WrongKey(
+            "this store is encrypted; its text cannot be read without its key".into(),
+        ));
+    }
     let (mseg_path, _vec_path, txt_path, _edg_path) = Segment::paths(dir, name);
     let mseg_file = File::open(&mseg_path)?;
     let mmap = unsafe { Mmap::map(&mseg_file)? };
@@ -690,15 +929,84 @@ pub fn read_live_texts_read_only(dir: &Path, name: &str) -> Result<Vec<ReadOnlyR
     Ok(records)
 }
 
+/// The committed, live text records of an encrypted store, decrypted into memory with the data
+/// key of its tenant. No content is written; as at every open, only what a stopped flush left
+/// behind is removed. The caller holds a shard lock, as for [`read_live_texts_read_only`].
+pub fn read_live_texts_sealed(
+    dir: &Path,
+    name: &str,
+    data_key: &[u8],
+    tenant: &str,
+) -> Result<Vec<ReadOnlyRecord>> {
+    let mut segment = Segment::open_sealed(dir, name, data_key, tenant)?;
+    // Nothing was changed, so nothing is to be written when it is dropped.
+    segment.closed = true;
+    let header = segment.header();
+    let visible = if header.format_version() >= 1 {
+        header.committed_count()
+    } else {
+        header.slot_count()
+    };
+    let mut records = Vec::new();
+    for index in 0..visible as usize {
+        let slot = segment.slot(index)?;
+        if slot.is_tombstoned() || slot.is_superseded() || slot.text_len_lz4() == 0 {
+            continue;
+        }
+        let raw = segment.read_text_block(TextRef {
+            text_ptr: slot.text_ptr(),
+            text_len_lz4: slot.text_len_lz4(),
+            text_len_raw: slot.text_len_raw(),
+        })?;
+        let text = String::from_utf8(raw)
+            .map_err(|error| MsegError::Corrupt(format!("slot text not utf8: {error}")))?;
+        records.push(ReadOnlyRecord {
+            slot_id: slot.id(),
+            layer: slot.layer(),
+            text,
+        });
+    }
+    Ok(records)
+}
+
 impl Drop for Segment {
     fn drop(&mut self) {
         // Best-effort flush on drop (SPEC §4.3 Shard::drop flushes). Errors are swallowed
         // here only because Drop cannot return them; explicit flush() is offered for callers
         // that must observe failure.
-        let _ = self.mmap.flush();
-        let _ = self.vec_mmap.flush();
-        let _ = self.txt_file.flush();
+        match &mut self.store {
+            Store::Files(files) => {
+                let _ = files.mmap.flush();
+                let _ = files.vec_mmap.flush();
+            }
+            Store::Sealed(_) => {
+                let _ = self.close();
+            }
+        }
     }
+}
+
+fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// A header claiming more slots than the store holds was damaged: refuse it rather than read
+/// past the end later.
+fn check_claimed(header: &FileHeader, capacity: usize) -> Result<()> {
+    let claimed = if header.format_version() < 1 {
+        header.slot_count()
+    } else {
+        header.slot_count().max(header.committed_count())
+    };
+    if claimed as usize > capacity {
+        return Err(MsegError::Corrupt(format!(
+            "header claims {claimed} slots but the store holds {capacity}"
+        )));
+    }
+    Ok(())
 }
 
 // --- header helpers (cast to/from the mmap prefix) ------------------------------
@@ -744,9 +1052,10 @@ mod crash_tests {
                 .unwrap();
             }
             // crash window: slots durable on disk, but committed_count NOT advanced (no flush()).
-            seg.mmap.flush().unwrap();
-            seg.vec_mmap.flush().unwrap();
-            seg.mseg_file.sync_all().unwrap();
+            let files = seg.files().unwrap();
+            files.mmap.flush().unwrap();
+            files.vec_mmap.flush().unwrap();
+            files.mseg_file.sync_all().unwrap();
             // (drop without flush = power loss here)
         }
         // reopen → recovery truncates the uncommitted tail.

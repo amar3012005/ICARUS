@@ -9,6 +9,7 @@ The Rust tests check the engine's encoding against the same file.
 """
 
 import hashlib
+import hmac
 import json
 import struct
 import sys
@@ -44,11 +45,22 @@ def encode(r: dict) -> dict:
     vector = [] if tombstone else r["vector"]
     edges = [] if tombstone else r["edges"]
 
-    text_hash = sha384(text)
-    vector_hash = sha384(b"".join(struct.pack("<f", x) for x in vector))
-    edges_hash = sha384(
-        u32(len(edges)) + b"".join(u32(t) + u8(kind) + u8(w) for t, kind, w in edges)
-    )
+    floats = b"".join(struct.pack("<f", x) for x in vector)
+    links = u32(len(edges)) + b"".join(u32(t) + u8(kind) + u8(w) for t, kind, w in edges)
+    # A record of an encrypted store signs HMAC-SHA-384 of its content under a key of the
+    # store, over what it is, the record and its generation, so that nobody without the key
+    # can confirm a guess of what it says.
+    keyed = "hash_key" in r
+
+    def commit(what: bytes, data: bytes) -> bytes:
+        if not keyed:
+            return sha384(data)
+        message = what + bytes.fromhex(r["id"]) + u64(r["generation"]) + data
+        return hmac.new(bytes.fromhex(r["hash_key"]), message, hashlib.sha384).digest()
+
+    text_hash = commit(b"text", text)
+    vector_hash = commit(b"vector", floats)
+    edges_hash = commit(b"edges", links)
 
     fields = [
         r["tenant"].encode("utf-8"),
@@ -66,7 +78,7 @@ def encode(r: dict) -> dict:
         r["key_id"].encode("ascii"),
         u8(2 if tombstone else 1),
         u32(r["slot"]),
-        u8((1 if r["superseded"] else 0) | (2 if r["adopted"] else 0)),
+        u8((1 if r["superseded"] else 0) | (2 if r["adopted"] else 0) | (4 if keyed else 0)),
         u64(int(r["entity_bitmap"])),
     ]
     message = b"icarus.record.v2" + b"".join(u32(len(f)) + f for f in fields)
@@ -142,6 +154,28 @@ INPUTS = [
         "superseded": False,
         "adopted": False,
         "entity_bitmap": "10",
+    },
+    {
+        "name": "a record of an encrypted store",
+        "tenant": "acme",
+        "store": "000102030405060708090a0b0c0d0e0f",
+        "id": "f0e0d0c0b0a090807060504030201000",
+        "generation": 3,
+        "layer": 0,
+        "created_at": "1700000000000000000",
+        "valid_from": "1600000000000000000",
+        "text": "alpha record",
+        "vector": [1.0, -0.5, 0.25, 0.0],
+        "edges": [[3, 1, 255]],
+        "epoch": 12,
+        "alg": "ML-DSA-65",
+        "key_id": "sig-0123456789abcdef",
+        "kind": "record",
+        "slot": 5,
+        "superseded": False,
+        "adopted": False,
+        "entity_bitmap": "0",
+        "hash_key": "4242424242424242424242424242424242424242424242424242424242424242",
     },
 ]
 

@@ -188,6 +188,31 @@ impl MnswIndex {
             .map_err(|e| MnswError::Usearch(e.to_string()))
     }
 
+    /// How many bytes [`MnswIndex::save_to_buffer`] writes.
+    pub fn serialized_len(&self) -> usize {
+        self.index.serialized_length()
+    }
+
+    /// Persist the index into `out`, which must be [`MnswIndex::serialized_len`] long. For an
+    /// encrypted store: nothing of the index is written to a file as it is.
+    pub fn save_to_buffer(&self, out: &mut [u8]) -> Result<()> {
+        self.index
+            .save_to_buffer(out)
+            .map_err(|e| MnswError::Usearch(e.to_string()))
+    }
+
+    /// Load an index of dimension `dim` from bytes written by [`MnswIndex::save_to_buffer`].
+    pub fn load_from_buffer(bytes: &[u8], dim: usize) -> Result<MnswIndex> {
+        let index = Index::new(&opts(dim)).map_err(|e| MnswError::Usearch(e.to_string()))?;
+        index
+            .load_from_buffer(bytes)
+            .map_err(|e| MnswError::Usearch(e.to_string()))?;
+        if std::env::var("MNEME_HNSW_EFS").is_err() {
+            index.change_expansion_search(scaled_efs(index.size()));
+        }
+        Ok(MnswIndex { index, dim })
+    }
+
     /// Load an index of dimension `dim` from a `.mnsw` file written by [`MnswIndex::save`].
     pub fn load(path: &Path, dim: usize) -> Result<MnswIndex> {
         let index = Index::new(&opts(dim)).map_err(|e| MnswError::Usearch(e.to_string()))?;

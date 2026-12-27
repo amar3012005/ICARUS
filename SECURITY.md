@@ -9,7 +9,7 @@ on this repository. Include a description, affected version/commit, and a reprod
 you have one. You'll get an acknowledgement, and we'll tell you our assessment and a fix
 timeline once we've reproduced it.
 
-**Never include a real `.amr` shard or its contents in a report.** A shard holds a
+**Never include a real store or its contents in a report.** A store holds a
 tenant's memories. Send the 202-byte header, slot ids, and the error instead.
 
 ## What mneme does and does not protect
@@ -30,11 +30,39 @@ written and flushed to `shard.ledger` through the write log `shard.wal` before t
 so a crash does not leave an unsigned record behind. `icarus verify --org <name>` checks the whole
 store and exits with code 2 when anything does not match.
 
+### Encryption at rest
+
+A tenant's memory text, vectors, links, record headers, codebook and search graph are stored only
+sealed, in the `sealed/` folder of the store, with AES-256-GCM-SIV under keys derived from that
+tenant's data key with HKDF-SHA-384. The write log and backups are sealed too. There is no setting
+that turns this off, and no memory text or vector is written to a temporary file. These are
+256-bit symmetric primitives, which no known quantum attack breaks. Each sealed blob has its own
+key, from a random salt, and is bound to its store, tenant and place, so it cannot be moved or
+swapped. The sealed index lists a SHA-384 hash of every chunk.
+
+- **Reading needs the key as well as writing.** With a passphrase vault, an agent or MCP server
+  needs `ICARUS_PASSPHRASE` to read. The daemon serves a read only to a caller that presents it.
+- **If the passphrase or key file is lost, the memories are lost.** There is no second key yet.
+- **Not hidden:** file names and sizes (so roughly how many records and how much text), when
+  files changed, and what the signature ledger and audit log hold: tenant name, record ids, slot
+  numbers, times, and hashes. The content hashes are keyed (HMAC-SHA-384), so they confirm no
+  guess about a memory.
+- **In memory the content is decrypted.** It is kept in anonymous memory that is wiped when given
+  back; the process asks the system to keep it out of swap (`mlock`) and out of core dumps, and
+  turns core dumps off. This is best effort: a system may refuse, hibernation writes memory to
+  disk, and another process running as you, or as an administrator, can read it.
+- **Text you give to other tools is theirs.** Harness files, skill files and exported output that
+  you ask ICARUS to write are ordinary readable files.
+- **A migration cannot reach copies made earlier**: git history, snapshots, backups of your own,
+  or blocks a disk has not yet overwritten.
+
 ### Stores written by 0.1.x
 
-0.1.x signed a record's text and slot number only, kept in `signatures.jsonl`. Such a store can be
-read, but not written, until a person runs `icarus migrate store --org <name>` (`--dry-run` shows
-the plan and writes nothing):
+0.1.x signed a record's text and slot number only, kept in `signatures.jsonl`, and encrypted
+nothing. Such a store is not opened for use until a person runs `icarus migrate store --org <name>`
+(`--dry-run` shows the plan and writes nothing). The migration first writes an encrypted backup of
+the store as it was into its `backup/` folder, then signs and encrypts, and removes the readable
+files:
 
 - **Only a record whose old signature verifies is signed** with the new, full signature.
 - A record with no old signature, a bad one, or one over an earlier text of that slot is **listed,
@@ -44,10 +72,15 @@ the plan and writes nothing):
   adoption, and their origin is not proven.
 - What the old signature never covered (vector, layer, times, links) is signed as it is found. A
   change to those made before the migration cannot be detected.
+- 0.1.x signed no deletion. A deleted record is signed as a deletion as it is found, with no proof
+  from the old key: who deleted it, and whether it was meant, cannot be known.
 - The old public key is the one in `~/.icarus/keys`; for a store from another machine pass its
   `ml-dsa-pk` with `--old-key <file>`. Old signatures count only during the migration.
-- An interrupted migration (`migration.pending` is in the store folder) is finished by running the
-  same command again. `signatures.jsonl` and `audit.jsonl` are left as they were.
+- An interrupted migration is finished by running the same command again. The old signatures are
+  kept sealed (`signatures.sealed`).
+- `icarus migrate restore <backup file> --into <empty folder>` writes the plain store back from the
+  backup, readable again; remove it when you are done. Delete `backup/` once you are sure you no
+  longer need the old store.
 
 - Secret signing keys are stored only encrypted, in a key vault made by `icarus init`: data
   keys and signing seeds are sealed with AES-256-GCM-SIV under a key that comes from the OS key
@@ -66,9 +99,9 @@ the plan and writes nothing):
   anchor, verification says "rollback not checked".
 - **Signed is not true.** A signature proves who wrote a record and that it did not change, not
   that what it says is correct.
-- **The search data is derived and not signed**: the graph index (`shard.mnsw`), the codebook
-  (`.mpq`) and the compressed codes in each slot. `icarus verify` does not check them. Changing
-  them can change which records a search returns or their order, not what a returned record says.
+- **The search data is derived and not signed**: the graph index, the codebook and the compressed
+  codes in each slot. Without the data key they cannot be changed unnoticed. A process that holds
+  it can change which records a search returns or their order, not what a returned record says.
 - **A running process keeps the files it opened.** Before restoring a backup under a running
   daemon, stop it (`icarus daemon stop`).
 - **A swapped vault is only detected with the fingerprint pin.** Someone who can write to
@@ -93,12 +126,15 @@ altered entry, a removed record and a log cut short are reported by `icarus veri
 `icarus audit verify`. Writes after the last checkpoint rest on ML-DSA alone, and a clean cut of
 both the store and the log back to an earlier write is what the anchor is for.
 
-### Interrupted compaction
+### Interrupted writes and compaction
 
-`compact` writes the new text and edge files beside the old ones and commits them with a journal,
-`shard.compaction`, before any record is pointed at them. A crash at any moment leaves every memory
-readable: the next open finishes a committed compaction and discards an uncommitted one. The
-standalone verifier applies the journal in memory and changes nothing.
+Changed data is written as new chunk files, and one rename of the sealed index makes them current.
+A crash at any moment leaves the store as it was before or after that write of the index, and the
+write log brings it up to the last committed write.
+If the last entry of the ledger or the audit log does not read while the write log still holds that
+write, the entry is written again from the write log. The content is the same, and no message is
+shown. The audit checkpoint file is never appended to: it is written whole and renamed into place, so
+any byte in it that does not read is reported as tampering.
 
 Builds before 0.2.0 moved the record offsets first. If one was stopped, it left `shard.txt.compact`
 or `shard.edg.compact`, and this version refuses to open the store and changes nothing. Do not run
@@ -109,25 +145,28 @@ folder, then restore it from a backup. Without one, text written to the new offs
 ### Checking a store without ICARUS
 
 `verifier/icarus_verify.py` checks a tenant folder with Python's standard library only. It has its
-own FIPS 204 and FIPS 205 verification code and shares nothing with the Rust engine. It needs the
-files, the public half of the vault and the root fingerprint you noted; no passphrase and no secret.
+own code for FIPS 204, FIPS 205, AES-256-GCM-SIV and Argon2id, and shares nothing with the Rust
+engine. It needs the files, the vault and the root fingerprint you noted. To check the content of
+a store it also needs the vault's key file or passphrase; without them it checks the signatures
+and the audit log, says that the content was not checked, and does not exit with 0. It cannot read
+a key held by the operating system's key store.
 
 ```bash
 python3 -I verifier/icarus_verify.py ~/.icarus/data/acme --keys ~/.icarus/keys \
     --root <fingerprint> --anchor acme-anchor.json
 ```
 
-Exit status: 0 verified and not older than the anchor, 1 cannot be read, 2 altered or damaged,
-3 rolled back, 4 wrong or missing fingerprint, 5 verified but rollback not checked. Run it on a
-stopped store or a copy. It passes NIST's ACVP signature-verification vectors for the sets it uses
-(a subset is in `verifier/testdata/`). That is a correctness test, not an audit or a validation.
+Exit status: 0 verified and not older than the anchor, 1 cannot be read or content not checked,
+2 altered or damaged, 3 rolled back, 4 wrong or missing fingerprint, 5 verified but rollback not
+checked. Run it on a stopped store or a copy. It decrypts about 1 MB a second, and takes about a
+minute to derive a key from a passphrase. It passes NIST's ACVP signature-verification vectors for
+the sets it uses, and the published vectors of RFC 8452 and RFC 9106 (in `verifier/testdata/` and
+its tests). That is a correctness test, not an audit or a validation.
 
 ### NOT provided
 
-- **Encryption at rest.** `.amr` is not encrypted. A reader with filesystem access reads
-  the records. Use full-disk/volume encryption and filesystem permissions. Shard files are
-  created `0600` in a `0700` directory by the reference maintenance tooling; if you copy
-  or back up shards yourself, preserve that.
+- **Protection of a bare `.amr` file.** The format itself is not encrypted; ICARUS encrypts the
+  stores it opens. A shard written by other tools is readable by whoever reads the file.
 - **Access control.** The format has no notion of users or roles. Tenant isolation is
   *one shard per tenant* — enforced by whatever opens the file, not by the file.
 - **Multi-writer safety across processes.** A shard takes a per-open lock. Two processes
@@ -140,7 +179,7 @@ or a published `singulance-amr` version, and read `CHANGELOG.md` before upgradin
 
 ## Handling shard data
 
-- A `.amr` file is tenant data. Treat backups with the same controls as a database dump.
+- A store is tenant data. It is encrypted, but keep the key apart from any copy of it.
 - Deleted records are **tombstoned, not erased**, until `compact()` reclaims the bytes. If
   you must guarantee erasure (e.g. a GDPR request), run compaction afterwards and make
   sure any snapshot taken before it is expired too.

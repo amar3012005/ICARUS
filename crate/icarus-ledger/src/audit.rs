@@ -253,8 +253,8 @@ pub fn checkpoint_frame(message: &[u8], key_id: &str, signature: &[u8]) -> Vec<u
     files::frame(&body)
 }
 
-/// Every whole checkpoint in the file, and how many bytes they take. A last one that was not
-/// finished never happened; anything else that does not read is tampering.
+/// Every checkpoint in the file, and how many bytes they take. The file is written whole and
+/// renamed into place, so anything in it that does not read is tampering, the last frame too.
 pub fn read_checkpoints(bytes: &[u8]) -> Result<(Vec<SignedCheckpoint>, usize)> {
     let altered = || Error::StoreTampered("the audit checkpoints were altered".into());
     let (_, _, header) =
@@ -264,8 +264,8 @@ pub fn read_checkpoints(bytes: &[u8]) -> Result<(Vec<SignedCheckpoint>, usize)> 
     loop {
         let (body, used) = match files::next(&bytes[at..]) {
             Next::Frame(body, used) => (body, used),
-            Next::End | Next::Torn => return Ok((out, at)),
-            Next::Corrupt => return Err(altered()),
+            Next::End => return Ok((out, at)),
+            Next::Torn | Next::Corrupt => return Err(altered()),
         };
         let mut c = Cursor(body);
         let message = c.bytes().ok_or_else(altered)?.to_vec();

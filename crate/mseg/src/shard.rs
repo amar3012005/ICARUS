@@ -98,6 +98,40 @@ fn try_lock_exclusive(_file: &File) -> Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn unlock(_file: &File) {}
 
+/// Take the writer lock of a shard directory.
+fn lock(dir: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false) // lock file content is irrelevant; never truncate
+        .open(dir.join(LOCK_NAME))?;
+    try_lock_exclusive(&file)?;
+    Ok(file)
+}
+
+/// The writer lock of a shard folder, held until it is dropped.
+pub struct DirLock(File);
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        unlock(&self.0);
+    }
+}
+
+/// What a shard folder holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// No store yet.
+    Empty,
+    /// Plain files, as ICARUS wrote them before encryption.
+    Plain,
+    /// An encrypted store.
+    Sealed,
+    /// Both, which only an unfinished migration or someone outside can leave.
+    Both,
+}
+
 /// One org's shard: an exclusive lock plus its [`Segment`]. CRUD is delegated to the
 /// segment; the lock is held for the shard's lifetime and released on drop (SPEC §4.3).
 pub struct Shard {
@@ -114,16 +148,15 @@ impl Shard {
     pub fn open(data_root: &Path, org_id: &str, dim: usize) -> Result<Shard> {
         validate_org_id(org_id)?;
         let dir = data_root.join(org_id);
+        if crate::segment::is_sealed_shard(&dir) {
+            return Err(MsegError::WrongKey(
+                "this store is encrypted; open it with its key".into(),
+            ));
+        }
         std::fs::create_dir_all(&dir)?;
 
         // acquire the lock BEFORE touching the segment files.
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false) // lock file content is irrelevant; never truncate
-            .open(dir.join(LOCK_NAME))?;
-        try_lock_exclusive(&lock_file)?;
+        let lock_file = lock(&dir)?;
 
         let segment = if dir.join(format!("{SEGMENT_NAME}.amr")).exists() {
             Segment::open(&dir, SEGMENT_NAME)?
@@ -139,6 +172,79 @@ impl Shard {
                 }
             }
             Segment::create(&dir, SEGMENT_NAME, dim)?
+        };
+
+        Ok(Shard {
+            org_id: org_id.to_string(),
+            dir,
+            lock_file,
+            segment,
+        })
+    }
+
+    /// Lock the folder of `org_id` without opening what is in it. The folder must be there.
+    pub fn lock(data_root: &Path, org_id: &str) -> Result<DirLock> {
+        validate_org_id(org_id)?;
+        lock(&data_root.join(org_id)).map(DirLock)
+    }
+
+    /// What the folder of `org_id` holds. Reads nothing and changes nothing.
+    pub fn form(data_root: &Path, org_id: &str) -> Result<Form> {
+        validate_org_id(org_id)?;
+        let dir = data_root.join(org_id);
+        let plain = ["amr", "vec", "txt", "edg"]
+            .iter()
+            .any(|ext| dir.join(format!("{SEGMENT_NAME}.{ext}")).exists());
+        Ok(match (plain, crate::segment::is_sealed_shard(&dir)) {
+            (false, false) => Form::Empty,
+            (true, false) => Form::Plain,
+            (false, true) => Form::Sealed,
+            (true, true) => Form::Both,
+        })
+    }
+
+    /// Open the encrypted shard of `org_id` with its data key. `new_store` is the id a store
+    /// that does not exist yet is created under; with `None` nothing is ever created.
+    pub fn open_sealed(
+        data_root: &Path,
+        org_id: &str,
+        dim: usize,
+        data_key: &[u8],
+        new_store: Option<[u8; 16]>,
+    ) -> Result<Shard> {
+        validate_org_id(org_id)?;
+        let dir = data_root.join(org_id);
+        if !crate::segment::is_sealed_shard(&dir) {
+            if ["amr", "vec", "txt", "edg"]
+                .iter()
+                .any(|ext| dir.join(format!("{SEGMENT_NAME}.{ext}")).exists())
+            {
+                return Err(MsegError::Corrupt(
+                    "this store is not encrypted yet; migrate it first. Nothing was changed".into(),
+                ));
+            }
+            if new_store.is_none() {
+                return Err(MsegError::Corrupt(format!(
+                    "there is no encrypted store for {org_id}; nothing was created"
+                )));
+            }
+        }
+        std::fs::create_dir_all(&dir)?;
+        let lock_file = lock(&dir)?;
+
+        // Looked at again now that the lock is held.
+        let segment = match new_store {
+            _ if crate::segment::is_sealed_shard(&dir) => {
+                Segment::open_sealed(&dir, SEGMENT_NAME, data_key, org_id)?
+            }
+            Some(store) => {
+                Segment::create_sealed(&dir, SEGMENT_NAME, dim, data_key, org_id, store)?
+            }
+            None => {
+                return Err(MsegError::Corrupt(format!(
+                    "there is no encrypted store for {org_id}; nothing was created"
+                )))
+            }
         };
 
         Ok(Shard {
@@ -170,7 +276,7 @@ impl Shard {
 impl Drop for Shard {
     fn drop(&mut self) {
         // flush data, then release the advisory lock (SPEC §4.3 Shard::drop).
-        let _ = self.segment.flush();
+        let _ = self.segment.close();
         unlock(&self.lock_file);
     }
 }

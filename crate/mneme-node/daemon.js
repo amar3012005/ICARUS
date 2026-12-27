@@ -35,12 +35,8 @@ const {
   migrateStore,
 } = require('./cli-lib.js');
 const keys = require('./keys.js');
-const { WRITE_OPERATIONS, daemonProof, daemonToken } = require('./daemon-client.js');
+const { DAEMON_PROTOCOL, WRITE_OPERATIONS, daemonProof, daemonToken } = require('./daemon-client.js');
 
-// Bump only when the daemon RPC contract changes incompatibly.  A CLI must never reuse an
-// older daemon simply because its /health endpoint answers: old daemons may ignore the
-// repository-scoped cfg sent over RPC and silently route a save to a different shard.
-const DAEMON_PROTOCOL = 6;
 
 const DEFAULT_PORT = Number(process.env.ICARUS_DAEMON_PORT || 8137);
 
@@ -179,36 +175,43 @@ function createServer(cfg) {
         const activeCfg = requestCfg && typeof requestCfg === 'object' ? requestCfg : cfg;
         const run = () => withAuditSource(CLIENT_SOURCES.has(source) ? source : 'daemon',
           () => executeMemoryOperation(operation, args || {}, activeCfg));
+        // Stores are encrypted: reading one needs the caller's passphrase as writing does.
         const value = WRITE_OPERATIONS.has(operation)
           ? await serializeWrite(opOrg(args || {}), () => keys.asCaller(activeCfg, auth, run))
-          : await run();
+          : operation === 'status' ? await run() : await keys.asCaller(activeCfg, auth, run);
         return send(res, 200, { value });
       }
       if (req.method === 'GET' && url.pathname === '/status') {
         return send(res, 200, statusReport(cfg));
       }
       if (req.method === 'POST' && url.pathname === '/ingest') {
-        const { dir, org } = await readJsonBody(req);
+        const { dir, org, auth } = await readJsonBody(req);
         if (!dir) return send(res, 400, { error: 'dir is required' });
-        return send(res, 200, await ingestDir(dir, org || 'default', cfg));
+        return send(res, 200, await serializeWrite(org || 'default',
+          () => keys.asCaller(cfg, auth, () => ingestDir(dir, org || 'default', cfg))));
       }
       if (req.method === 'POST' && url.pathname === '/recall') {
-        const { query, org, topK, usePq } = await readJsonBody(req);
+        const { query, org, topK, usePq, auth } = await readJsonBody(req);
         if (!query) return send(res, 400, { error: 'query is required' });
-        return send(res, 200, await recallQuery(query, org || 'default', cfg, topK || 5, !!usePq));
+        return send(res, 200, await keys.asCaller(cfg, auth,
+          () => recallQuery(query, org || 'default', cfg, topK || 5, !!usePq)));
       }
       if (req.method === 'POST' && url.pathname === '/train-pq') {
-        const { org, seed } = await readJsonBody(req);
-        const store = openStore(cfg, org || 'default');
-        const live = store.liveCount();
-        if (!live) return send(res, 400, { error: `org "${org || 'default'}" has no memories yet` });
-        store.trainPq(seed ?? 42);
-        return send(res, 200, { org: org || 'default', liveVectors: live });
+        const { org, seed, auth } = await readJsonBody(req);
+        return keys.asCaller(cfg, auth, () => {
+          const store = openStore(cfg, org || 'default');
+          const live = store.liveCount();
+          if (!live) return send(res, 400, { error: `org "${org || 'default'}" has no memories yet` });
+          store.trainPq(seed ?? 42);
+          return send(res, 200, { org: org || 'default', liveVectors: live });
+        });
       }
       if (req.method === 'POST' && url.pathname === '/compact') {
-        const { org } = await readJsonBody(req);
-        const store = openStore(cfg, org || 'default');
-        return send(res, 200, { org: org || 'default', reclaimedBytes: Number(store.compact()) || 0 });
+        const { org, auth } = await readJsonBody(req);
+        return keys.asCaller(cfg, auth, () => {
+          const store = openStore(cfg, org || 'default');
+          return send(res, 200, { org: org || 'default', reclaimedBytes: Number(store.compact()) || 0 });
+        });
       }
       send(res, 404, { error: 'not found' });
     } catch (e) {

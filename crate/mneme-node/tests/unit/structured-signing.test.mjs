@@ -7,7 +7,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initTestKeys } from '../helpers/test-keys.mjs';
@@ -99,7 +100,13 @@ test('without the signing keys a save fails and no record appears', opts, async 
   const cfg = cfgFor('c');
   await lib.saveStructuredMemory('synthetic fact before the keys go', 'sig-org', cfg, { title: 't', _noScope: true });
   const before = lib.openStore(cfg, 'sig-org').liveCount();
-  const text = readFileSync(join(cfg.dataRoot, 'sig-org', 'shard.txt'));
+  lib.openStore(cfg, 'sig-org').flush();
+  const files = () => readdirSync(join(cfg.dataRoot, 'sig-org'), { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath ?? entry.path, entry.name))
+    .sort()
+    .map((file) => [file, createHash('sha256').update(readFileSync(file)).digest('hex')]);
+  const was = files();
   renameSync(join(home, 'keys'), join(home, 'keys-away'));
   keys.forget();
   try {
@@ -108,7 +115,7 @@ test('without the signing keys a save fails and no record appears', opts, async 
       () => lib.saveLocalMemory('must not appear', 'sig-org', cfg, {}),
     ]) await assert.rejects(async () => write(), /ICARUS_VAULT_NOT_INITIALISED/);
     assert.equal(lib.openStore(cfg, 'sig-org').liveCount(), before);
-    assert.deepEqual(readFileSync(join(cfg.dataRoot, 'sig-org', 'shard.txt')), text, 'not a byte of text was written');
+    assert.deepEqual(files(), was, 'not a byte of the store was written');
   } finally {
     renameSync(join(home, 'keys-away'), join(home, 'keys'));
     keys.forget();

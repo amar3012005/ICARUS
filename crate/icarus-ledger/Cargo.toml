@@ -16,6 +16,7 @@ fault-injection = ["mseg/fault-injection"]
 mseg = { path = "../mseg" }
 mseg-format = { path = "../mseg-format" }
 icarus-crypto = { path = "../icarus-crypto" }
+zeroize = "=1.9.2"
 sha2 = "=0.11.3"
 getrandom = { version = "=0.4.3", features = ["sys_rng"] }
 base64 = "=0.22.1"

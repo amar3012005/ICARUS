@@ -65,8 +65,7 @@ impl Segment {
         }
 
         // persist the codebook next to the segment as <name>.mpq, and record its offset != 0.
-        let path = self.dir().join(format!("{}.mpq", self.name()));
-        mpq::save(&cb, &path, 0).map_err(|e| MsegError::Index(e.to_string()))?;
+        self.save_codebook(&cb)?;
         self.with_header_mut(|h| h.set_pq_codebook_off(1)); // non-zero = "PQ trained" (SPEC §3.3)
         self.flush()?;
         self.set_pq_cache(cb.clone()); // avoid an immediate reload-from-disk on the next recall_pq
@@ -88,8 +87,7 @@ impl Segment {
                     "pq_codebook: segment has no trained PQ codebook".into(),
                 ));
             }
-            let path = self.dir().join(format!("{}.mpq", self.name()));
-            let cb = mpq::load(&path).map_err(|e| MsegError::Corrupt(format!("mpq load: {e}")))?;
+            let cb = self.load_codebook()?;
             self.set_pq_cache(cb);
         }
         Ok(self.pq_cache_ref().expect("just populated above"))

@@ -16,6 +16,8 @@ mod types;
 
 pub use image::{SlotImage, MAX_LAYER};
 pub use mseg_format::{flags, MsegError, Result, MAX_TEXT_BYTES};
-pub use segment::{read_live_texts_read_only, ReadOnlyRecord, Segment, SlotId};
-pub use shard::Shard;
+pub use segment::{
+    read_live_texts_read_only, read_live_texts_sealed, ReadOnlyRecord, Segment, SlotId,
+};
+pub use shard::{DirLock, Form, Shard};
 pub use types::{Filter, Hit, MemoryInput};

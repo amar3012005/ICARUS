@@ -99,9 +99,9 @@ pub struct MnemeStore {
 impl MnemeStore {
     /// Open (or create) the shard for `org_id` under `data_root` with embedding dimension `dim`.
     ///
-    /// Every write is signed with the tenant's key from the vault in `key_dir` (default:
-    /// `$ICARUS_HOME/keys`, else `~/.icarus/keys`), created with `icarus init`. A passphrase is
-    /// read from `ICARUS_PASSPHRASE`. Reading needs no secret.
+    /// The store is encrypted and every write signed, with the tenant's keys from the vault in
+    /// `key_dir` (default: `$ICARUS_HOME/keys`, else `~/.icarus/keys`), created with
+    /// `icarus init`. A passphrase is read from `ICARUS_PASSPHRASE`.
     #[new]
     #[pyo3(signature = (data_root, org_id, dim, key_dir=None))]
     fn open(
@@ -121,8 +121,9 @@ impl MnemeStore {
             },
             None => KeyLocation::from_env().map_err(to_py_err)?,
         };
-        let signer = EnvSigner::new(keys.clone(), &data_root);
-        let mut shard = SignedShard::open(&data_root, &org_id, dim, keys).map_err(to_py_err)?;
+        let mut signer = EnvSigner::new(keys.clone(), &data_root);
+        let mut shard =
+            SignedShard::open(&data_root, &org_id, dim, keys, &mut signer).map_err(to_py_err)?;
         shard.set_source("python").map_err(to_py_err)?;
         Ok(MnemeStore { shard, signer, dim })
     }
@@ -170,6 +171,7 @@ impl MnemeStore {
         out.set_item("failures", report.failures)?;
         out.set_item("store_error", report.store_error)?;
         out.set_item("legacy", report.legacy)?;
+        out.set_item("encrypted", report.encrypted)?;
         match report.audit {
             Some(audit) => {
                 let log = PyDict::new(py);

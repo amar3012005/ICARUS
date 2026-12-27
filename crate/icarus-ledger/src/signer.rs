@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use icarus_crypto::sig::Algorithm;
 use icarus_crypto::vault::{self, Credentials, Signed, Vault};
+use zeroize::Zeroizing;
 
 use crate::anchor::AnchorPlace;
 use crate::error::{Error, Result};
@@ -17,6 +18,15 @@ pub trait RecordSigner {
     fn sign_audit(&mut self, tenant: &str, msg: &[u8]) -> Result<Signed>;
     /// Sign an audit checkpoint with the vault's checkpoint key.
     fn sign_checkpoint(&mut self, msg: &[u8]) -> Result<Signed>;
+    /// The key `tenant`'s store is encrypted with. `create` makes the tenant's keys if there
+    /// are none, which only a new store may ask for; otherwise their absence is a wrong key.
+    fn data_key(&mut self, tenant: &str, create: bool) -> Result<Zeroizing<Vec<u8>>>;
+}
+
+fn no_key(tenant: &str) -> Error {
+    Error::WrongKey(format!(
+        "this vault holds no key for tenant {tenant}: it is not the vault this store was made with"
+    ))
 }
 
 impl RecordSigner for Vault {
@@ -31,6 +41,13 @@ impl RecordSigner for Vault {
     }
     fn sign_checkpoint(&mut self, msg: &[u8]) -> Result<Signed> {
         Ok(Vault::sign_checkpoint(self, msg)?)
+    }
+    fn data_key(&mut self, tenant: &str, create: bool) -> Result<Zeroizing<Vec<u8>>> {
+        if create {
+            return Ok(Vault::data_key(self, tenant)?);
+        }
+        self.existing_data_key(tenant)?
+            .ok_or_else(|| no_key(tenant))
     }
 }
 
@@ -58,6 +75,12 @@ impl RecordSigner for Arc<Mutex<Vault>> {
             .lock()
             .map_err(|_| Error::Io("the vault is unusable".into()))?;
         RecordSigner::sign_checkpoint(&mut *vault, msg)
+    }
+    fn data_key(&mut self, tenant: &str, create: bool) -> Result<Zeroizing<Vec<u8>>> {
+        let mut vault = self
+            .lock()
+            .map_err(|_| Error::Io("the vault is unusable".into()))?;
+        RecordSigner::data_key(&mut *vault, tenant, create)
     }
 }
 
@@ -131,5 +154,12 @@ impl RecordSigner for EnvSigner {
     }
     fn sign_checkpoint(&mut self, msg: &[u8]) -> Result<Signed> {
         self.with(|v| v.sign_checkpoint(msg))
+    }
+    fn data_key(&mut self, tenant: &str, create: bool) -> Result<Zeroizing<Vec<u8>>> {
+        if create {
+            return self.with(|v| v.data_key(tenant));
+        }
+        self.with(|v| v.existing_data_key(tenant))?
+            .ok_or_else(|| no_key(tenant))
     }
 }

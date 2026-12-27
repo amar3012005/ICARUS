@@ -20,9 +20,6 @@ pub const LEDGER: &str = "shard.ledger";
 pub const LEDGER_NEW: &str = "shard.ledger.new";
 pub const WAL: &str = "shard.wal";
 pub const WAL_TMP: &str = "shard.wal.tmp";
-/// There while a store written by 0.1.x is being migrated.
-pub const MIGRATING: &str = "migration.pending";
-
 pub const AUDIT: &str = "audit.log";
 pub const AUDIT_NEW: &str = "audit.log.new";
 pub const CHECKPOINTS: &str = "audit.checkpoints";
@@ -30,6 +27,8 @@ pub const CHECKPOINTS_NEW: &str = "audit.checkpoints.new";
 
 const LEDGER_MAGIC: &[u8; 8] = b"ICLEDGR2";
 const WAL_MAGIC: &[u8; 8] = b"ICWAL003";
+/// The write log of an encrypted store: everything after the epoch of a frame is sealed.
+const WAL_SEALED_MAGIC: &[u8; 8] = b"ICWAL004";
 pub const AUDIT_MAGIC: &[u8; 8] = b"ICAUDIT1";
 pub const CHECKPOINT_MAGIC: &[u8; 8] = b"ICACKPT1";
 const VERSION: u16 = 1;
@@ -215,8 +214,16 @@ pub struct Checkpointed {
     pub epoch: u64,
 }
 
-pub fn wal_header(at: Checkpointed) -> Vec<u8> {
-    let mut out = WAL_MAGIC.to_vec();
+fn wal_magic(sealed: bool) -> &'static [u8; 8] {
+    if sealed {
+        WAL_SEALED_MAGIC
+    } else {
+        WAL_MAGIC
+    }
+}
+
+pub fn wal_header(at: Checkpointed, sealed: bool) -> Vec<u8> {
+    let mut out = wal_magic(sealed).to_vec();
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&at.ledger_len.to_le_bytes());
@@ -227,9 +234,10 @@ pub fn wal_header(at: Checkpointed) -> Vec<u8> {
     out
 }
 
-pub fn read_wal_header(bytes: &[u8]) -> Option<Checkpointed> {
+/// `None` also for the log of the other kind of store: an encrypted one is never read as plain.
+pub fn read_wal_header(bytes: &[u8], sealed: bool) -> Option<Checkpointed> {
     let mut c = Cursor(bytes);
-    if c.take(8)? != WAL_MAGIC || c.u16()? != VERSION {
+    if c.take(8)? != wal_magic(sealed) || c.u16()? != VERSION {
         return None;
     }
     c.u16()?;

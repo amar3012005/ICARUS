@@ -30,6 +30,8 @@ const { callMemory, callOnDisk } = require('./daemon-client.js');
 const telemetry = require('./telemetry.js');
 const { c, glyphs, heading, ok, err, bullet, rule, spinnerFrame, colorizeHelp } = require('./theme.js');
 
+const warn = (text) => `${c.command('!')} ${text}`;
+
 // Flags that are pure on/off switches (no value token follows) — everything else keeps the
 // original "consume the next token as this flag's value" behavior unchanged, so `--k 5`,
 // `--org acme`, `--seed 7` etc. are byte-identical to before this set existed. A heuristic
@@ -215,7 +217,7 @@ async function cmdHarness(flags, cfg) {
   telemetry.record(HOME, cfg, 'harness_initialized', { agent: flags.agent || 'other', version: ICARUS_VERSION });
 }
 
-const MIGRATE_USAGE = 'usage: icarus migrate store --org <name> [--dry-run] [--adopt <all|superseded|slot,slot,…>] [--old-key <ml-dsa-pk file>]';
+const MIGRATE_USAGE = 'usage: icarus migrate store --org <name> [--dry-run] [--adopt <all|superseded|slot,slot,…>] [--old-key <ml-dsa-pk file>]\n       icarus migrate restore <backup file> --into <empty folder>';
 
 function parseAdopt(value) {
   if (value === undefined) return {};
@@ -230,14 +232,23 @@ function slotList(slots) {
   return slots.length > 20 ? `${slots.slice(0, 20).join(', ')}, … (${slots.length})` : slots.join(', ');
 }
 
-/** `icarus migrate store`: sign what a 0.1.x store holds. Only a record whose old signature
+/** `icarus migrate restore`: the plain store a migration's backup holds, written back. */
+function cmdMigrateRestore(flags, cfg) {
+  const backup = flags._[1];
+  if (!backup || !flags.into) throw new Error(MIGRATE_USAGE);
+  const { tenant, into } = require('./cli-lib.js').restoreStore(cfg, path.resolve(backup), path.resolve(flags.into));
+  console.log(ok(`restored store "${tenant}" into ${c.path(path.join(into, tenant))}`));
+  console.log(c.dim('  It is not encrypted. To use it, migrate it again.'));
+}
+
+/** `icarus migrate store`: encrypt a store and sign what it holds. Only a record whose signature
  * verifies is signed; the others are listed and stay held back until a person adopts them. */
 async function cmdMigrateStore(flags, cfg) {
   const org = flags.org || 'default';
   if ('adopt' in flags && flags.adopt === undefined) throw new Error(MIGRATE_USAGE);
   if ('old-key' in flags && flags['old-key'] === undefined) throw new Error(MIGRATE_USAGE);
   const dryRun = !!flags['dry-run'];
-  const { pending, report, heldBack } = await callOnDisk('migrate_store', {
+  const { pending, legacy, report, heldBack } = await callOnDisk('migrate_store', {
     org,
     options: {
       dryRun,
@@ -246,8 +257,8 @@ async function cmdMigrateStore(flags, cfg) {
     },
   }, cfg);
   const will = dryRun ? 'would be ' : '';
-  console.log(`\n${heading(dryRun ? 'Migration plan (nothing was written)' : 'Migration')} ${c.dim(`store "${org}"${pending ? '' : ', already signed'}`)}\n`);
-  console.log(`  ${report.verified} records ${will}signed: their 0.1.x signature verified.`);
+  console.log(`\n${heading(dryRun ? 'Migration plan (nothing was written)' : 'Migration')} ${c.dim(`store "${org}"${pending ? '' : ', already encrypted'}`)}\n`);
+  console.log(`  ${report.verified} records ${will}signed: their signature verified.`);
   if (report.deleted) console.log(`  ${report.deleted} deletions ${will}signed.`);
   if (report.already) console.log(`  ${report.already} slots were signed before.`);
   if (report.adopted.length) console.log(`  ${report.adopted.length} records ${will}adopted and marked as adopted: slots ${slotList(report.adopted)}.`);
@@ -264,7 +275,11 @@ async function cmdMigrateStore(flags, cfg) {
   } else if (!report.unreadable.length) {
     console.log(ok(dryRun ? 'every record can be signed.' : 'every record is signed.'));
   }
-  if (dryRun) console.log(c.dim('\n  Run again without --dry-run to sign.'));
+  if (report.backup) console.log(`\n  Encrypted. The store as it was is kept, encrypted, in:\n    ${c.path(report.backup)}`);
+  if (report.gitRepository) {
+    console.log(warn(`this store lies in the git repository ${report.gitRepository}. Whatever of it was committed while it was not encrypted stays readable in the history.`));
+  }
+  if (dryRun) console.log(c.dim(`\n  Run again without --dry-run to ${pending ? 'encrypt and sign' : 'sign'}.`));
   else if (pending) console.log(c.dim(`\n  Check it with: icarus verify --org ${org}`));
 }
 
@@ -1399,6 +1414,7 @@ async function verifyWholeStore(org, cfg, anchorFile) {
   const adopted = r.adopted ? ` (${r.adopted} adopted at migration, not proven)` : '';
   console.log(`${r.verified} verified${adopted}, ${r.deleted} signed deletions, ${r.unsigned.length} unsigned, ${r.failures.length} failed.`);
   if (r.legacy) console.log(c.dim(`This store was written by 0.1.x: it can be read, not written, until it is migrated: icarus migrate store --org ${org}`));
+  else if (!r.encrypted) console.log(c.dim(`This store is not encrypted: it can be read, not written, until it is migrated: icarus migrate store --org ${org}`));
   else if (r.unsigned.length) console.log(c.dim(`Unsigned records are held back from recall. See them with: icarus migrate store --org ${org} --dry-run`));
   if (r.audit) printAudit(org, r.audit);
   let rolledBack = 0;
@@ -1741,6 +1757,7 @@ async function main() {
       case 'backup': {
         const report = require('./cli-lib.js').backupMemoryShards(cfg);
         console.log(ok(`backed up ${report.copies.length} shard tree(s) → ${c.path(report.dest)}`));
+        for (const dir of report.plain) console.log(warn(`${dir} is not encrypted: migrate the store it is a copy of, then remove this copy.`));
         break;
       }
       case 'prune': await cmdPrune(flags, cfg); break;
@@ -1753,6 +1770,7 @@ async function main() {
       case 'harness': await cmdHarness(flags, cfg); break;
       case 'migrate':
         if (flags._[0] === 'store') await cmdMigrateStore(flags, cfg);
+        else if (flags._[0] === 'restore') cmdMigrateRestore(flags, cfg);
         else if (flags._[0] === undefined && !flags.org) cmdMigrate(flags);
         else throw new Error(`${MIGRATE_USAGE}\n       icarus migrate [--dry-run] [--agent <name>] [--repo <dir>]   (harness files)`);
         break;
@@ -1889,6 +1907,7 @@ async function main() {
                                         calls are made; existing graph data is copied safely.
   icarus migrate [--dry-run] [--agent claude|codex|cursor|grok|all] [--repo <dir>]
   icarus migrate store --org <name> [--dry-run] [--adopt <all|superseded|slots>] [--old-key <file>]
+  icarus migrate restore <backup file> --into <empty folder>
                                         sign a store written by 0.1.x (see also: icarus verify)
                                         inspect or explicitly migrate v0.3 harness metadata and
                                         legacy graph placement. Never rewrites .amr shards.
@@ -2027,8 +2046,8 @@ async function main() {
     }
   } catch (e) {
     console.error(err(e.message));
-    // 4: the passphrase or key file does not open the keys.
-    process.exit(/ICARUS_VAULT_WRONG_SECRET/.test(e.message) ? 4 : 1);
+    // 2: the store is not what was written. 4: the passphrase or key file does not open the keys.
+    process.exit(/ICARUS_VAULT_WRONG_SECRET/.test(e.message) ? 4 : /ICARUS_STORE_TAMPERED/.test(e.message) ? 2 : 1);
   }
 }
 

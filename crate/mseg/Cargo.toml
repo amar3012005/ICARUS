@@ -24,9 +24,11 @@ fault-injection = []
 mseg-format = { path = "../mseg-format" }
 mnsw-index = { path = "../mnsw-index" }
 mpq = { path = "../mpq" }
+icarus-crypto = { path = "../icarus-crypto" }
 memmap2.workspace = true
 zerocopy.workspace = true
 rayon.workspace = true
+zeroize = "=1.9.2"
 
 [target.'cfg(unix)'.dependencies]
 # advisory shard lock via flock(2) (SPEC §4.3, see shard.rs for the fcntl-vs-flock note)

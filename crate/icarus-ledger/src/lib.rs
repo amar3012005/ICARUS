@@ -15,6 +15,7 @@
 
 pub mod anchor;
 pub mod audit;
+mod backup;
 mod error;
 mod fault;
 mod files;
@@ -30,15 +31,18 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use icarus_crypto::seal::StoreKey;
 use icarus_crypto::sig::Algorithm;
 use icarus_crypto::vault::{self, Loaded};
-use mseg::{Filter, Hit, MemoryInput, Segment, Shard, SlotImage, MAX_LAYER, MAX_TEXT_BYTES};
+use mseg::{Filter, Form, Hit, MemoryInput, Segment, Shard, SlotImage, MAX_LAYER, MAX_TEXT_BYTES};
 use mseg_format::{EDGE_NONE, EDGE_UPDATES, SENTINEL_U32};
+use zeroize::Zeroizing;
 
 pub use anchor::{Anchor, AnchorPlace, AnchorStatus};
+pub use backup::restore_backup;
 pub use error::{Error, Result};
 pub use manifest::{forget_anchor, AuditReport};
-pub use message::{edges_hash, text_hash, vector_hash, Record, TAG};
+pub use message::{content_hashes, edges_hash, text_hash, vector_hash, Record, TAG};
 pub use migrate::{Adopt, Migration};
 pub use signer::{EnvSigner, KeyLocation, RecordSigner};
 
@@ -115,6 +119,8 @@ pub struct Report {
     pub audit: Option<AuditReport>,
     /// Whether the store is at least what its anchor saw.
     pub rollback: AnchorStatus,
+    /// Whether the store's files are encrypted. One that is not can only be read.
+    pub encrypted: bool,
 }
 
 impl Report {
@@ -160,8 +166,6 @@ pub struct SignedShard {
     rollback: AnchorStatus,
     /// Set when a failed write left memory and disk apart; only reopening helps.
     broken: bool,
-    /// A migration from 0.1.x was started and not finished: only `migrate` writes.
-    migrating: bool,
 }
 
 impl Deref for SignedShard {
@@ -210,12 +214,67 @@ struct LoggedTx {
 
 impl SignedShard {
     /// Open the store of `tenant` under `data_root`, finishing any write that was interrupted
-    /// after it was committed. Needs no passphrase: verifying uses public keys only.
-    pub fn open(data_root: &Path, tenant: &str, dim: usize, keys: KeyLocation) -> Result<Self> {
-        let shard = Shard::open(data_root, tenant, dim)?;
+    /// after it was committed. A new store is encrypted under a key `signer` holds; an
+    /// encrypted one opens only with that key. A store of an earlier ICARUS that is not
+    /// encrypted opens for reading and verifying only.
+    pub fn open(
+        data_root: &Path,
+        tenant: &str,
+        dim: usize,
+        keys: KeyLocation,
+        signer: &mut dyn RecordSigner,
+    ) -> Result<Self> {
+        let migrated = migrate::finish_interrupted(data_root, tenant, signer, &keys)?;
+        let shard = Self::open_shard(data_root, tenant, dim, signer)?;
+        let mut this = Self::around(data_root, tenant, shard, keys);
+        this.start()?;
+        if migrated && this.state == State::Ready {
+            this.write_anchor(true);
+        }
+        Ok(this)
+    }
+
+    /// The data files of `tenant`, in the one form they are in. Only a store that does not
+    /// exist yet is created, and always encrypted.
+    fn open_shard(
+        data_root: &Path,
+        tenant: &str,
+        dim: usize,
+        signer: &mut dyn RecordSigner,
+    ) -> Result<Shard> {
+        let form = Shard::form(data_root, tenant)?;
+        let dir = data_root.join(tenant);
+        let has_log = [files::LEDGER, files::WAL, files::AUDIT]
+            .iter()
+            .any(|name| dir.join(name).exists());
+        Ok(match form {
+            Form::Both => {
+                return Err(tampered(
+                    "the store is there both encrypted and not; nothing was changed",
+                ))
+            }
+            Form::Sealed => {
+                let key = signer.data_key(tenant, false)?;
+                Shard::open_sealed(data_root, tenant, dim, &key, None)?
+            }
+            Form::Plain => Shard::open(data_root, tenant, dim)?,
+            Form::Empty if has_log => {
+                return Err(tampered(
+                    "the store's data files are gone and its logs are here; nothing was changed",
+                ))
+            }
+            Form::Empty => {
+                let key = signer.data_key(tenant, true)?;
+                Shard::open_sealed(data_root, tenant, dim, &key, Some(random_id()?))?
+            }
+        })
+    }
+
+    /// A handle on the shard of which nothing has been read yet.
+    fn around(data_root: &Path, tenant: &str, shard: Shard, keys: KeyLocation) -> Self {
         let anchor = anchor::Slot::of(&keys.anchors, data_root, tenant);
         let anchored = anchor.read().map_err(|e| e.to_string());
-        let mut this = Self {
+        Self {
             shard,
             keys,
             public: None,
@@ -240,23 +299,50 @@ impl SignedShard {
             anchored,
             rollback: AnchorStatus::default(),
             broken: false,
-            migrating: false,
-        };
-        match this.load() {
+        }
+    }
+
+    /// Forget what was read of the store, to read it again. The shard, the keys and the lock
+    /// stay.
+    fn reset(&mut self) {
+        self.state = State::Ready;
+        self.store = [0; 16];
+        self.epoch = 0;
+        self.entries.clear();
+        self.ledger_entries = 0;
+        self.ledger_len = 0;
+        self.ledger = None;
+        self.wal = None;
+        self.wal_len = 0;
+        self.commits = 0;
+        self.audit = None;
+        self.audit_len = 0;
+        self.head = [0; 48];
+        self.head_then = None;
+        self.unchecked_head = None;
+        self.checkpointed = 0;
+        self.anchored = self.anchor.read().map_err(|e| e.to_string());
+        self.rollback = AnchorStatus::default();
+        self.broken = false;
+    }
+
+    /// Read the logs and compare the store with its anchor.
+    fn start(&mut self) -> Result<()> {
+        match self.load() {
             Ok(()) => {}
             // What cannot be trusted is kept as it is and reported; it is never repaired or
             // deleted by guessing.
             Err(Error::StoreTampered(reason)) => {
-                eprintln!("[icarus] warning: {} ({tenant})", reason);
-                this.state = State::Damaged(reason);
-                this.ledger = None;
-                this.wal = None;
-                this.audit = None;
+                eprintln!("[icarus] warning: {} ({})", reason, self.tenant());
+                self.state = State::Damaged(reason);
+                self.ledger = None;
+                self.wal = None;
+                self.audit = None;
             }
             Err(e) => return Err(e),
         }
-        this.judge_anchor();
-        Ok(this)
+        self.judge_anchor();
+        Ok(())
     }
 
     /// Name who asks for the writes that follow: one of [`audit::SOURCES`].
@@ -284,7 +370,6 @@ impl SignedShard {
         let has_ledger = self.path(files::LEDGER).exists();
         let has_wal = self.path(files::WAL).exists();
         let has_audit = self.path(files::AUDIT).exists();
-        self.migrating = self.path(files::MIGRATING).exists();
         match (has_ledger, has_wal) {
             // Nothing signed here: a new store, one whose creation was interrupted, or one of
             // an earlier ICARUS.
@@ -293,11 +378,14 @@ impl SignedShard {
                     self.state = State::Absent;
                     return Ok(());
                 }
+                // Nothing is ever written into a store that is not encrypted.
+                if !self.is_sealed() {
+                    self.state = State::Legacy;
+                    return Ok(());
+                }
                 return self.create();
             }
-            // A migration that stopped while the ledger was being created leaves an audit log
-            // and no ledger; it is started again.
-            (false, false) if has_audit && !self.migrating => {
+            (false, false) if has_audit || self.is_sealed() => {
                 return Err(tampered(
                     "the signature ledger and the write log are missing",
                 ))
@@ -316,12 +404,18 @@ impl SignedShard {
         if tenant != self.tenant() {
             return Err(tampered("this signature ledger belongs to another tenant"));
         }
+        if self.sealed_store_id().is_some_and(|id| id != store) {
+            return Err(tampered("the logs are not those of this store's data"));
+        }
         self.store = store;
         let audit_header = self.audit_header()?;
         let audit_end = std::fs::metadata(self.path(files::AUDIT))?.len();
 
         if !has_wal {
-            if ledger.len() != header_len || audit_end != audit_header {
+            if ledger.len() != header_len
+                || audit_end != audit_header
+                || self.sealed_epoch().is_some_and(|epoch| epoch != 0)
+            {
                 return Err(tampered("the write log is missing"));
             }
             // Creation stopped between the two files.
@@ -335,13 +429,14 @@ impl SignedShard {
         }
 
         let mut wal = files::read_all(&self.path(files::WAL))?;
-        let mut at =
-            files::read_wal_header(&wal).ok_or_else(|| tampered("the write log was altered"))?;
+        let sealed = self.is_sealed();
+        let mut at = files::read_wal_header(&wal, sealed)
+            .ok_or_else(|| tampered("the write log was altered"))?;
 
         // A compaction that stopped between replacing the ledger and replacing the log.
         if wal.len() == files::WAL_HEADER_LEN && at.ledger_len != ledger.len() as u64 {
             if let Ok(next) = files::read_all(&self.path(files::WAL_TMP)) {
-                if let Some(to) = files::read_wal_header(&next) {
+                if let Some(to) = files::read_wal_header(&next, sealed) {
                     let expected = Checkpointed {
                         ledger_len: ledger.len() as u64,
                         ..at
@@ -354,7 +449,14 @@ impl SignedShard {
             }
         }
 
-        let logged = read_log(&wal[files::WAL_HEADER_LEN..], at.epoch)?;
+        let logged = read_log(&wal[files::WAL_HEADER_LEN..], at.epoch, self.store_key())?;
+        // The data says which write it was last saved at: an older copy of it, put back
+        // under newer logs, is not this store.
+        if let Some(saved) = self.sealed_epoch() {
+            if saved < at.epoch || saved > at.epoch + logged.len() as u64 {
+                return Err(tampered("the store's data is not as new as its logs"));
+            }
+        }
         let trusted = usize::try_from(at.ledger_len)
             .ok()
             .filter(|&n| n >= header_len && n <= ledger.len())
@@ -460,7 +562,10 @@ impl SignedShard {
                 if change.record.tenant != self.tenant() || change.record.store != self.store {
                     return Err(tampered("the write log belongs to another store"));
                 }
-                if change.record.mismatch(&change.image).is_some()
+                if change
+                    .record
+                    .mismatch(&change.image, self.hash_key())
+                    .is_some()
                     || !self.signature_is_valid(&change.record, &change.signature)?
                 {
                     return Err(unverified());
@@ -494,6 +599,7 @@ impl SignedShard {
             }
             self.append_audit(&tx.entry, &tx.entry_signature)?;
         }
+        self.shard.segment().set_sealed_epoch(self.epoch);
         self.commits = 1;
         self.wal = Some(files::open_append(&self.path(files::WAL))?);
         self.wal_len = self.path(files::WAL).metadata()?.len();
@@ -502,8 +608,10 @@ impl SignedShard {
     }
 
     fn create(&mut self) -> Result<()> {
-        self.store = random_id()?;
+        // The data was sealed under its id; logs of another id would not be its logs.
+        self.store = self.sealed_store_id().ok_or(Error::NeedsMigration)?;
         self.epoch = 0;
+        self.shard.segment().set_sealed_epoch(0);
         let header = files::ledger_header(&self.store, self.tenant());
         files::write_new(&self.path(files::LEDGER_NEW), &header)?;
         // The segment first, so that a ledger never describes a segment that is not on disk.
@@ -534,7 +642,7 @@ impl SignedShard {
 
     /// Replace the write log with an empty one that starts at the current ledger.
     fn new_wal(&mut self) -> Result<()> {
-        let header = files::wal_header(self.position_on_disk(self.ledger_len));
+        let header = files::wal_header(self.position_on_disk(self.ledger_len), self.is_sealed());
         files::write_new(&self.path(files::WAL_TMP), &header)?;
         fault::point("checkpoint-wal-tmp");
         // Closed before the rename: Windows will not replace an open file.
@@ -666,7 +774,7 @@ impl SignedShard {
             )));
         }
         match &self.state {
-            State::Ready if self.migrating => Err(Error::NeedsMigration),
+            State::Ready if !self.is_sealed() => Err(Error::NeedsMigration),
             State::Ready => Ok(()),
             State::Legacy => Err(Error::NeedsMigration),
             State::Damaged(reason) => Err(tampered(format!("{reason}; nothing was written"))),
@@ -686,10 +794,19 @@ impl SignedShard {
         self.check_head()?;
         let epoch = self.epoch + 1;
         let tenant = self.tenant().to_string();
+        let hash_key = self.hash_key().map(|key| Zeroizing::new(*key));
         let mut signed = Vec::with_capacity(changes.len());
         for change in &changes {
             let (mut key_id, mut alg) = signer.signing_key(&tenant)?;
             let image = &change.image;
+            let [text_hash, vector_hash, edges_hash] = content_hashes(
+                hash_key.as_deref(),
+                &change.id,
+                change.generation,
+                &image.text,
+                &image.vector,
+                &image.edges,
+            );
             let mut record = Record {
                 tenant: tenant.clone(),
                 store: self.store,
@@ -698,9 +815,9 @@ impl SignedShard {
                 layer: image.layer,
                 created_at: image.created_at,
                 valid_from: image.valid_from,
-                text_hash: text_hash(&image.text),
-                vector_hash: vector_hash(&image.vector),
-                edges_hash: edges_hash(&image.edges),
+                text_hash,
+                vector_hash,
+                edges_hash,
                 epoch,
                 alg,
                 key_id: key_id.clone(),
@@ -709,6 +826,7 @@ impl SignedShard {
                 superseded: image.superseded,
                 entity_bitmap: image.entity_bitmap,
                 adopted: change.adopted,
+                keyed: hash_key.is_some(),
             };
             let mut signature = signer.sign(&tenant, &record.encode())?;
             if signature.key_id != record.key_id {
@@ -732,15 +850,33 @@ impl SignedShard {
         let wrote = signed.iter().map(|(r, _)| manifest::touched(r)).collect();
         let (entry, entry_signature) = self.seal(signer, op, epoch, wrote)?;
 
-        let mut body = epoch.to_le_bytes().to_vec();
-        files::push_bytes(&mut body, &entry);
-        files::push_bytes(&mut body, &entry_signature);
-        body.extend_from_slice(&(changes.len() as u16).to_le_bytes());
+        // Sized once, so that no copy of the content is left behind by growing.
+        let size = entry.len()
+            + entry_signature.len()
+            + changes
+                .iter()
+                .map(|c| {
+                    c.image.text.len() + 4 * c.image.vector.len() + 6 * c.image.edges.len() + 8192
+                })
+                .sum::<usize>();
+        let mut content = Zeroizing::new(Vec::with_capacity(size));
+        files::push_bytes(&mut content, &entry);
+        files::push_bytes(&mut content, &entry_signature);
+        content.extend_from_slice(&(changes.len() as u16).to_le_bytes());
         for ((record, signature), change) in signed.iter().zip(&changes) {
-            files::push_bytes(&mut body, &record.encode());
-            files::push_bytes(&mut body, signature);
-            files::push_content(&mut body, &change.image);
+            files::push_bytes(&mut content, &record.encode());
+            files::push_bytes(&mut content, signature);
+            files::push_content(&mut content, &change.image);
         }
+        // The write log holds content, so it is never written unsealed.
+        let number = epoch.to_le_bytes();
+        let sealed = self
+            .store_key()
+            .ok_or(Error::NeedsMigration)?
+            .seal(&[b"wal", &number], &content)
+            .map_err(|e| Error::Io(format!("sealing the write log: {e}")))?;
+        let mut body = number.to_vec();
+        body.extend_from_slice(&sealed);
         self.log(&files::frame(&body))?;
 
         // Committed. From here a failure is finished by the next open, not undone.
@@ -757,6 +893,7 @@ impl SignedShard {
             }
             self.shard.segment().apply(change.slot, &change.image)?;
         }
+        self.shard.segment().set_sealed_epoch(epoch);
         fault::point("after-apply");
         for (record, signature) in signed {
             self.append_entry(record, &signature)?;
@@ -845,7 +982,7 @@ impl SignedShard {
         files::write_new(&self.path(files::LEDGER_NEW), &out)?;
         files::write_new(
             &self.path(files::WAL_TMP),
-            &files::wal_header(self.position_on_disk(out.len() as u64)),
+            &files::wal_header(self.position_on_disk(out.len() as u64), self.is_sealed()),
         )?;
         self.ledger = None;
         self.wal = None;
@@ -1122,7 +1259,7 @@ impl SignedShard {
     /// In a signed store a record without a signature (left out by a migration, or put there
     /// from outside) is held back from recall and reading. A store of 0.1.x has none and reads as before.
     fn quarantines(&self) -> bool {
-        self.state == State::Ready && !self.migrating
+        self.state == State::Ready
     }
 
     /// How many hits to ask the engine for, so that `k` remain after holding some back.
@@ -1188,7 +1325,7 @@ impl SignedShard {
                 Err(e) => return failed(&format!("cannot be read: {e}")),
             }
         };
-        if let Some(what) = record.mismatch(&image) {
+        if let Some(what) = record.mismatch(&image, self.hash_key()) {
             return failed(&format!("the {what} is not what was signed"));
         }
         if !self.signature_is_valid(&record, &signature)? {
@@ -1203,14 +1340,15 @@ impl SignedShard {
         })
     }
 
-    /// A store of 0.1.x that is not, or not completely, migrated.
+    /// A store of 0.1.x that has not been migrated: nothing of it is signed.
     fn unmigrated(&self) -> bool {
-        self.state == State::Legacy || self.migrating
+        self.state == State::Legacy
     }
 
-    /// True when a migration was started and did not finish.
-    pub fn is_migrating(&self) -> bool {
-        self.state != State::Legacy && self.migrating
+    /// True for a store that is not encrypted: it can be read, and written only once
+    /// `migrate` has encrypted it.
+    pub fn needs_migration(&self) -> bool {
+        self.state == State::Legacy || (self.state == State::Ready && !self.is_sealed())
     }
 
     /// True for a store written by 0.1.x: it has no signed ledger, so it opens for reading only.
@@ -1230,6 +1368,7 @@ impl SignedShard {
         let mut report = Report {
             legacy: self.unmigrated(),
             rollback: self.rollback.clone(),
+            encrypted: self.is_sealed(),
             ..Report::default()
         };
         if matches!(self.state, State::Ready | State::Damaged(_))
@@ -1239,6 +1378,9 @@ impl SignedShard {
         }
         if let State::Damaged(reason) = &self.state {
             report.store_error = Some(reason.clone());
+        }
+        if let Err(changed) = self.shard.segment().check_files() {
+            report.store_error.get_or_insert(changed.to_string());
         }
         let in_ledger = self.entries.keys().max().map_or(0, |&s| s + 1);
         let mut ids = HashMap::new();
@@ -1299,7 +1441,12 @@ fn remove_if_there(path: &Path) -> Result<()> {
 }
 
 /// The committed transactions of a write log. A last one that was not finished never happened.
-fn read_log(mut bytes: &[u8], checkpoint_epoch: u64) -> Result<Vec<LoggedTx>> {
+/// `key` is the key of an encrypted store; the log of one that is not holds nothing sealed.
+fn read_log(
+    mut bytes: &[u8],
+    checkpoint_epoch: u64,
+    key: Option<&StoreKey>,
+) -> Result<Vec<LoggedTx>> {
     let altered = || tampered("the write log was altered");
     let mut out = Vec::new();
     loop {
@@ -1308,10 +1455,17 @@ fn read_log(mut bytes: &[u8], checkpoint_epoch: u64) -> Result<Vec<LoggedTx>> {
             Next::End | Next::Torn => return Ok(out),
             Next::Corrupt => return Err(altered()),
         };
+        let opened;
         let mut c = Cursor(body);
         let epoch = c.u64().ok_or_else(altered)?;
         if epoch != checkpoint_epoch + out.len() as u64 + 1 {
             return Err(tampered("the write log is out of order"));
+        }
+        if let Some(key) = key {
+            opened = key
+                .open(&[b"wal", &epoch.to_le_bytes()], c.0)
+                .map_err(|_| altered())?;
+            c = Cursor(&opened);
         }
         let entry = c.bytes().ok_or_else(altered)?.to_vec();
         let entry_signature = c.bytes().ok_or_else(altered)?.to_vec();
