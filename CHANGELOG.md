@@ -30,6 +30,13 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
   passphrase from the caller. A running older daemon is replaced automatically.
 - Audit checkpoints are signed with SLH-DSA-SHA2-256s (was 128s).
 - The Node addon no longer exports functions that hand out or accept raw secret keys.
+- A store holding `shard.txt.compact` or `shard.edg.compact`, left by a stopped compaction of an
+  earlier version, is refused and left untouched (see SECURITY.md).
+
+### Fixed
+- A crash during `compact` could leave records reading as other records' text, and compacting
+  again could destroy the only good copy. Compaction is now committed through a journal and
+  finished or discarded on the next open.
 
 ### Changed
 - Updated the Rust and Node dependencies, including fixes for published advisories.

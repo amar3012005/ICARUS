@@ -586,13 +586,25 @@ class Image:
 
 
 class Segment:
-    """The slot files of a store: shard.amr, .vec, .txt and .edg."""
+    """The slot files of a store: shard.amr, .vec, .txt and .edg.
+
+    A compaction that was stopped after its commit point left its journal, shard.compaction.
+    It is applied here in memory, as ICARUS does on disk when it next opens the store.
+    """
 
     def __init__(self, folder):
         self.amr = read_file(os.path.join(folder, "shard.amr"))
         self.vec = read_file(os.path.join(folder, "shard.vec"))
-        self.txt = read_file(os.path.join(folder, "shard.txt"))
-        self.edg = read_file(os.path.join(folder, "shard.edg"), missing=b"")
+        journal = read_file(os.path.join(folder, "shard.compaction"), missing=b"")
+        self.moved = compaction_moves(journal) if journal else {}
+
+        def region(name):
+            # With a journal, the new file is the one to read until it has been renamed.
+            after = os.path.join(folder, f"shard.{name}.next")
+            return after if journal and os.path.exists(after) else os.path.join(folder, f"shard.{name}")
+
+        self.txt = read_file(region("txt"))
+        self.edg = read_file(region("edg"), missing=b"")
         if len(self.amr) < 4096 or self.amr[:6] != b"AMR\x00\x00\x00":
             raise Tampered("shard.amr is not a slot file")
         version = int.from_bytes(self.amr[6:8], "little")
@@ -617,6 +629,8 @@ class Segment:
         )
         if image.deleted:
             return image
+        new_ptr, new_edges = self.moved.get(i, (None, None))
+        ptr = ptr if new_ptr is None else new_ptr
         if raw > MAX_TEXT or packed > 2 * MAX_TEXT:
             raise ValueError("impossible length")
         if packed:
@@ -627,6 +641,7 @@ class Segment:
         adjacency = slot[170:202]
         if flags & 0x10:
             start, count = struct.unpack_from("<II", adjacency, 0)
+            start = start if new_edges is None else new_edges
             if start + 8 * count > len(self.edg):
                 raise ValueError("edges outside the edge file")
             image.edges = [struct.unpack_from("<IBB", self.edg, start + 8 * n) for n in range(count)]
@@ -634,6 +649,26 @@ class Segment:
             inline = (struct.unpack_from("<IBB", adjacency, 8 * n) for n in range(4))
             image.edges = [e for e in inline if e[0] != NO_TARGET and e[1] != 0]
         return image
+
+
+def compaction_moves(journal):
+    """The new text and edge offsets per slot, from the journal of a compaction."""
+    body, checksum = journal[:-8], journal[-8:]
+    value = 0xCBF29CE484222325
+    for byte in body:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    if (
+        len(body) < 28
+        or body[:8] != b"ICRSCMP1"
+        or value.to_bytes(8, "little") != checksum
+        or len(body) != 28 + 13 * int.from_bytes(body[24:28], "little")
+    ):
+        raise Tampered("the compaction journal shard.compaction is damaged")
+    moves = {}
+    for at in range(28, len(body), 13):
+        slot, kinds, text_ptr, edge_ptr = struct.unpack_from("<IBII", body, at)
+        moves[slot] = (text_ptr if kinds & 1 else None, edge_ptr if kinds & 2 else None)
+    return moves
 
 
 def read_file(path, missing=None):

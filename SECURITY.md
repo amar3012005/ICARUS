@@ -77,6 +77,19 @@ altered entry, a removed record and a log cut short are reported by `icarus veri
 `icarus audit verify`. Writes after the last checkpoint rest on ML-DSA alone, and a clean cut of
 both the store and the log back to an earlier write is what the anchor is for.
 
+### Interrupted compaction
+
+`compact` writes the new text and edge files beside the old ones and commits them with a journal,
+`shard.compaction`, before any record is pointed at them. A crash at any moment leaves every memory
+readable: the next open finishes a committed compaction and discards an uncommitted one. The
+standalone verifier applies the journal in memory and changes nothing.
+
+Builds before 0.2.0 moved the record offsets first. If one was stopped, it left `shard.txt.compact`
+or `shard.edg.compact`, and this version refuses to open the store and changes nothing. Do not run
+the old `compact` again: it overwrites that file, which may hold the only good copy. Copy the whole
+folder, then restore it from a backup. Without one, text written to the new offsets is in
+`shard.txt.compact` and the rest is still in `shard.txt`, so some records can be recovered by hand.
+
 ### Checking a store without ICARUS
 
 `verifier/icarus_verify.py` checks a tenant folder with Python's standard library only. It has its

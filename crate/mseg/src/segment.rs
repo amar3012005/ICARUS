@@ -7,6 +7,7 @@
 //!                   before PQ). mmap'd RW, grown in lockstep with the slot array.
 //!   `<name>.txt`  — append-only LZ4 text region (SPEC §1.5 clarification). Plain file:
 //!                   blocks appended on insert, pread+decompressed on read.
+//!   `<name>.compaction` — present only while a compaction is being carried out.
 //!
 //! SAFETY: both mmaps are `unsafe` (mutating a mapped file is UB if done out from under the
 //! map). `Segment` owns the files and the maps together and is the sole writer; growth flushes
@@ -19,10 +20,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use memmap2::{Mmap, MmapMut};
 use mseg_format::{
-    flags, read_text, FileHeader, MsegError, Result, SlotHeader, TextRef, EDGE_WIRE_BYTES,
-    FILE_HEADER_SIZE, MAX_TEXT_BYTES, SLOT_REGION_OFFSET, SLOT_SIZE,
+    read_text, FileHeader, MsegError, Result, SlotHeader, TextRef, FILE_HEADER_SIZE,
+    MAX_TEXT_BYTES, SLOT_REGION_OFFSET, SLOT_SIZE,
 };
 use zerocopy::{FromBytes, IntoBytes};
+
+mod compaction;
 
 /// Slots the segment is grown by when capacity is exceeded (amortizes remap cost).
 const GROW_SLOTS: usize = 4096;
@@ -58,6 +61,8 @@ pub struct Segment {
     capacity: usize,                          // slots the current maps can hold
     hnsw: Option<crate::index::AsyncIndexer>, // optional async HNSW overlay (P3)
     pq_cache: Option<mpq::PqCodebook>, // lazily-loaded `.mpq` codebook (P4 ADC recall — pq.rs/crud.rs)
+    /// A committed compaction is not finished: slots and files may disagree.
+    interrupted: bool,
 }
 
 /// Largest vector dimension a segment header may claim.
@@ -87,6 +92,7 @@ impl Segment {
     /// files of the same name.
     pub fn create(dir: &Path, name: &str, dim: usize) -> Result<Segment> {
         std::fs::create_dir_all(dir)?;
+        compaction::Files::of(dir, name).discard_all()?;
         let (mseg_path, vec_path, txt_path, edg_path) = Self::paths(dir, name);
 
         let now = SystemTime::now()
@@ -149,6 +155,7 @@ impl Segment {
             capacity: INITIAL_SLOTS,
             hnsw: None,
             pq_cache: None,
+            interrupted: false,
         };
         seg.flush()?;
         Ok(seg)
@@ -156,6 +163,7 @@ impl Segment {
 
     /// Open an existing segment, validating the file header.
     pub fn open(dir: &Path, name: &str) -> Result<Segment> {
+        compaction::refuse_old_leftovers(dir, name)?;
         let (mseg_path, vec_path, txt_path, edg_path) = Self::paths(dir, name);
         let mseg_file = OpenOptions::new().read(true).write(true).open(&mseg_path)?;
         let mmap = unsafe { MmapMut::map_mut(&mseg_file)? };
@@ -225,7 +233,11 @@ impl Segment {
             capacity,
             hnsw: None,
             pq_cache: None,
+            interrupted: false,
         };
+        // A committed compaction is finished first; an uncommitted one is thrown away.
+        seg.finish_compaction()?;
+        compaction::Files::of(dir, name).discard_staged()?;
         seg.recover_if_needed()?;
         Ok(seg)
     }
@@ -385,6 +397,7 @@ impl Segment {
 
     /// Append an LZ4 text block to `.txt`, returning its `TextRef`. Append-only.
     pub(crate) fn append_text_block(&mut self, text: &[u8]) -> Result<TextRef> {
+        self.check_not_interrupted()?;
         // Build the block in memory via the format crate, then append to the file.
         let mut region: Vec<u8> = Vec::new();
         let mut r = mseg_format::append_text(&mut region, text)?;
@@ -402,6 +415,7 @@ impl Segment {
     /// Refuse a text reference that points outside `.txt` or claims more than a memory may
     /// hold, before anything is allocated for it.
     fn check_text_ref(&self, r: TextRef) -> Result<()> {
+        self.check_not_interrupted()?;
         let start = r.text_ptr as u64;
         let end = start + r.text_len_lz4 as u64;
         if end > self.txt_len || r.text_len_raw as usize > MAX_TEXT_BYTES {
@@ -430,105 +444,6 @@ impl Segment {
             text_len_raw: r.text_len_raw,
         };
         read_text(&buf, local)
-    }
-
-    /// Compact the variable text region (SPEC §5.5): rewrite `<name>.txt` keeping only the
-    /// blocks of LIVE slots, reclaiming the bytes of tombstoned/superseded memories (which
-    /// `delete` never frees — §6.4). Slot ids are NOT renumbered (§6.3): the fixed slot array
-    /// and `.vec` are untouched; only each live slot's `text_ptr` is rewritten to its new offset
-    /// in the compacted file. Returns the bytes reclaimed.
-    ///
-    /// This is a rare maintenance op — call it with the shard otherwise idle (no concurrent
-    /// recall). It is correct on completion; it is not crash-atomic across the `.mseg`/`.txt`
-    /// pair, so if interrupted mid-rename, re-run it (no data is lost — the slot array still
-    /// names every live memory; only `text_ptr`s may need the rewrite to finish).
-    pub fn compact(&mut self) -> Result<u64> {
-        let n = self.slot_count() as usize;
-        let txt_path = self.dir.join(format!("{}.txt", self.name));
-        let tmp_path = self.dir.join(format!("{}.txt.compact", self.name));
-        let old_len = self.txt_len;
-
-        let mut tmp = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        let mut new_len: u64 = 0;
-        // copy each live slot's raw (still-compressed) block into the new file, rewrite its ptr.
-        for i in 0..n {
-            let mut slot = self.slot(i)?;
-            if slot.is_tombstoned() || slot.text_len_lz4() == 0 {
-                continue;
-            }
-            let len = slot.text_len_lz4() as usize;
-            self.check_text_ref(TextRef {
-                text_ptr: slot.text_ptr(),
-                text_len_lz4: slot.text_len_lz4(),
-                text_len_raw: slot.text_len_raw(),
-            })?;
-            let mut buf = vec![0u8; len];
-            self.txt_file
-                .seek(SeekFrom::Start(slot.text_ptr() as u64))?;
-            self.txt_file.read_exact(&mut buf)?;
-            tmp.write_all(&buf)?;
-            slot.set_text_ptr(new_len as u32);
-            self.write_slot(i, &slot)?;
-            new_len += len as u64;
-        }
-        tmp.flush()?;
-        tmp.sync_all()?;
-        drop(tmp);
-
-        // commit: durably write the rewritten slot ptrs, then atomically swap in the new file.
-        self.mmap.flush()?;
-        std::fs::rename(&tmp_path, &txt_path)?;
-        self.txt_file = OpenOptions::new().read(true).write(true).open(&txt_path)?;
-        self.txt_len = new_len;
-        let compacted_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        self.with_header_mut(|h| {
-            h.set_var_region_len(new_len as u32);
-            h.set_last_compact_at(compacted_at);
-        });
-
-        // reclaim the `.edg` overflow region too: copy each LIVE overflow slot's edge block into a
-        // fresh file and rewrite its descriptor — orphaned blocks from edge updates are dropped.
-        let edg_path = self.dir.join(format!("{}.edg", self.name));
-        let edg_tmp = self.dir.join(format!("{}.edg.compact", self.name));
-        let old_edg = self.edg_len;
-        let mut etmp = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&edg_tmp)?;
-        let mut enew: u64 = 0;
-        for i in 0..n {
-            let mut slot = self.slot(i)?;
-            if slot.is_tombstoned() || !slot.has_flag(flags::EDGE_OVERFLOW) {
-                continue;
-            }
-            let (ptr, count) = slot.edge_overflow();
-            let len = count as usize * EDGE_WIRE_BYTES;
-            let mut buf = vec![0u8; len];
-            self.edg_file.seek(SeekFrom::Start(ptr as u64))?;
-            self.edg_file.read_exact(&mut buf)?;
-            etmp.write_all(&buf)?;
-            slot.set_edge_overflow(enew as u32, count);
-            self.write_slot(i, &slot)?;
-            enew += len as u64;
-        }
-        etmp.flush()?;
-        etmp.sync_all()?;
-        drop(etmp);
-        self.mmap.flush()?;
-        std::fs::rename(&edg_tmp, &edg_path)?;
-        self.edg_file = OpenOptions::new().read(true).write(true).open(&edg_path)?;
-        self.edg_len = enew;
-
-        self.flush()?;
-        Ok((old_len.saturating_sub(new_len)) + old_edg.saturating_sub(enew))
     }
 
     /// Flush all maps + files to disk (msync + fsync).
@@ -569,6 +484,7 @@ impl Segment {
     /// Append raw typed-edge bytes to the `.edg` region; returns the byte offset. Append-only
     /// (old overflow blocks are orphaned on rewrite, reclaimed at compact — same as `.txt`).
     pub(crate) fn append_edge_bytes(&mut self, buf: &[u8]) -> Result<u32> {
+        self.check_not_interrupted()?;
         let off = self.edg_len;
         self.edg_file.seek(SeekFrom::End(0))?;
         self.edg_file.write_all(buf)?;
@@ -578,6 +494,7 @@ impl Segment {
 
     /// Read `len` typed-edge bytes from the `.edg` region at `ptr`.
     pub(crate) fn read_edge_bytes(&self, ptr: u32, len: usize) -> Result<Vec<u8>> {
+        self.check_not_interrupted()?;
         let end = (ptr as u64).saturating_add(len as u64);
         if end > self.edg_len {
             return Err(MsegError::OutOfBounds {
@@ -722,7 +639,22 @@ pub fn read_live_texts_read_only(dir: &Path, name: &str) -> Result<Vec<ReadOnlyR
             "committed slot count exceeds AMR slot capacity".into(),
         ));
     }
-    let mut text_file = File::open(txt_path)?;
+    // A committed compaction that is not finished is applied here in memory only: the text is
+    // in the new file if that has not been renamed yet, at the offsets of the journal.
+    let files = compaction::Files::of(dir, name);
+    let moved: std::collections::HashMap<u32, u32> = match files.journal()? {
+        Some(journal) => journal
+            .moves
+            .iter()
+            .filter_map(|m| Some((m.slot, m.text_ptr?)))
+            .collect(),
+        None => Default::default(),
+    };
+    let mut text_file = if !moved.is_empty() && files.txt_next.exists() {
+        File::open(&files.txt_next)?
+    } else {
+        File::open(txt_path)?
+    };
     let mut records = Vec::new();
     for index in 0..visible_slots as usize {
         let offset = SLOT_REGION_OFFSET + index * SLOT_SIZE;
@@ -733,7 +665,11 @@ pub fn read_live_texts_read_only(dir: &Path, name: &str) -> Result<Vec<ReadOnlyR
             continue;
         }
         let mut block = vec![0u8; slot.text_len_lz4() as usize];
-        text_file.seek(SeekFrom::Start(slot.text_ptr() as u64))?;
+        let ptr = moved
+            .get(&(index as u32))
+            .copied()
+            .unwrap_or_else(|| slot.text_ptr());
+        text_file.seek(SeekFrom::Start(u64::from(ptr)))?;
         text_file.read_exact(&mut block)?;
         let raw = read_text(
             &block,

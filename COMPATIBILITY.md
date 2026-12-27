@@ -27,7 +27,7 @@ One directory per tenant under `<dataRoot>/<org>/`. Observed file set:
 |---|---|---|
 | `shard.amr` | `crate/mseg` | The structured slot records. **The slot format is frozen** — it survived production contact without a field change and is the actual contract. |
 | `shard.vec` | `crate/mseg` | Parallel raw-f32 vector array, one entry per slot. |
-| `shard.txt` | `crate/mneme-bm25` | Lexical/BM25 index. |
+| `shard.txt` | `crate/mseg` | Append-only LZ4 text region. |
 | `shard.edg` | `crate/mseg` | Typed relationship edges. |
 | `shard.mnsw` | `crate/mnsw-index` | Serialized usearch HNSW graph, built lazily. |
 | `shard.lock` | `crate/mseg` | Empty; an `flock(LOCK_EX\|LOCK_NB)` on its descriptor is the lock. |
@@ -36,6 +36,7 @@ One directory per tenant under `<dataRoot>/<org>/`. Observed file set:
 | `shard.wal` | `crate/icarus-ledger` | Since 0.2.0: write log. It is replayed when the store is opened; do not delete it. |
 | `audit.log` | `crate/icarus-ledger` | Since 0.2.0: one signed, chained entry per committed write. A store without it does not verify. |
 | `audit.checkpoints` | `crate/icarus-ledger` | Since 0.2.0: SLH-DSA signatures over the head of `audit.log`. |
+| `shard.compaction` | `crate/mseg` | Since 0.2.0: journal of a committed compaction, there only until it is finished. With `shard.txt.next` and `shard.edg.next`, do not delete it: the next open finishes the work. |
 | `signatures.jsonl` | Node layer | 0.1.x only: per-slot ML-DSA-65 signatures over slot and text. Read, no longer written. |
 
 Notes that are part of the baseline, not incidental:

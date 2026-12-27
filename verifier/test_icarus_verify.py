@@ -75,6 +75,18 @@ def flip(data, at, bit=1):
     return bytes(out)
 
 
+def journal(text_len, edge_len, moves):
+    """A compaction journal as ICARUS writes it: {slot: (text offset, edge offset)}."""
+    body = b"ICRSCMP1" + struct.pack("<QQI", text_len, edge_len, len(moves))
+    for slot, (text_ptr, edge_ptr) in sorted(moves.items()):
+        kinds = (text_ptr is not None) + 2 * (edge_ptr is not None)
+        body += struct.pack("<IBII", slot, kinds, text_ptr or 0, edge_ptr or 0)
+    value = 0xCBF29CE484222325
+    for byte in body:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return body + value.to_bytes(8, "little")
+
+
 class Stores(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -230,6 +242,64 @@ class Stores(unittest.TestCase):
         self.expect(v.TAMPERED, "not validly signed")
 
     # ---- the stored content
+
+    def stage_compaction(self):
+        """Leave the store as a compaction does at its commit point; return the moves."""
+        amr, txt, edg = self.read("shard.amr"), self.read("shard.txt"), self.read("shard.edg")
+        new_txt, new_edg, moves = b"", b"", {}
+        for i in range(struct.unpack_from("<I", amr, 12)[0]):
+            at = 4096 + 202 * i
+            flags = struct.unpack_from("<H", amr, at + 4)[0]
+            if flags & 0x01:
+                continue
+            text_ptr, packed = struct.unpack_from("<II", amr, at + 22)
+            moved = [None, None]
+            if packed:
+                moved[0] = len(new_txt)
+                new_txt += txt[text_ptr : text_ptr + packed]
+            if flags & 0x10:
+                start, count = struct.unpack_from("<II", amr, at + 170)
+                moved[1] = len(new_edg)
+                new_edg += edg[start : start + 8 * count]
+            moves[i] = tuple(moved)
+        self.assertLess(len(new_txt), len(txt), "the test store has nothing to reclaim")
+        self.assertTrue(any(e is not None for _, e in moves.values()), "no overflowing edges")
+        self.write("shard.txt.next", new_txt)
+        self.write("shard.edg.next", new_edg)
+        self.write("shard.compaction", journal(len(new_txt), len(new_edg), moves))
+        return moves
+
+    def move_slots(self, moves, slots):
+        amr = bytearray(self.read("shard.amr"))
+        for slot in slots:
+            text_ptr, edge_ptr = moves[slot]
+            if text_ptr is not None:
+                struct.pack_into("<I", amr, 4096 + 202 * slot + 22, text_ptr)
+            if edge_ptr is not None:
+                struct.pack_into("<I", amr, 4096 + 202 * slot + 170, edge_ptr)
+        self.write("shard.amr", bytes(amr))
+
+    def test_a_compaction_stopped_at_any_step_still_verifies(self):
+        moves = self.stage_compaction()
+        slots = sorted(moves)
+        for label, step in [
+            ("committed", lambda: None),
+            ("half the slots moved", lambda: self.move_slots(moves, slots[: len(slots) // 2])),
+            ("all slots moved", lambda: self.move_slots(moves, slots)),
+            ("text renamed", lambda: os.replace(self.path("shard.txt.next"), self.path("shard.txt"))),
+            ("edges renamed", lambda: os.replace(self.path("shard.edg.next"), self.path("shard.edg"))),
+        ]:
+            step()
+            with self.subTest(label):
+                code, out = self.verify()
+                self.assertEqual(code, 0, out)
+
+    def test_a_damaged_compaction_journal_is_refused(self):
+        self.stage_compaction()
+        data = self.read("shard.compaction")
+        self.write("shard.compaction", flip(data, len(data) // 2))
+        code, out = self.verify()
+        self.assertEqual(code, 2, out)
 
     def test_altered_text(self):
         data = self.read("shard.txt")

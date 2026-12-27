@@ -3,8 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use icarus_crypto::vault::{self, Credentials, NewSource, Vault};
 use icarus_ledger::{AnchorPlace, AnchorStatus, Error, KeyLocation, SignedShard, SlotStatus};
@@ -622,6 +624,11 @@ fn crash_child() {
         ),
         "delete" => store.delete(&mut vault, 0).unwrap(),
         "compact" => drop(store.compact().unwrap()),
+        // Says when it starts, so that it can be killed from outside while at work.
+        "compact-announced" => {
+            println!("\nready");
+            store.compact().unwrap();
+        }
         other => panic!("unknown operation {other}"),
     }
     store.flush().unwrap();
@@ -722,6 +729,124 @@ fn a_crash_while_compacting_the_ledger_loses_nothing() {
     assert_clean(&mut store);
     drop(store);
     assert_clean(&mut world.open());
+}
+
+/// A store whose compaction has plenty to move: deleted, replaced and linked records.
+fn churned(world: &World, records: u32) {
+    let mut vault = world.vault();
+    let mut store = world.open();
+    for i in 0..records {
+        let long = format!("record {i} holds {}; ", i * 7919).repeat(1 + i as usize % 30);
+        store.insert(&mut vault, mem(&long, i as f32)).unwrap();
+    }
+    for i in (0..records).step_by(9) {
+        for n in 0..12 {
+            store.add_edge(&mut vault, i, n, 1, 1).unwrap();
+        }
+    }
+    for i in (1..records).step_by(7) {
+        store
+            .rewrite_text(&mut vault, i, &format!("rewritten {i}"))
+            .unwrap();
+    }
+    for i in (0..records).step_by(3) {
+        store.delete(&mut vault, i).unwrap();
+    }
+}
+
+fn assert_compaction_lost_nothing(
+    world: &World,
+    before: &BTreeMap<u32, Option<SlotImage>>,
+    when: &str,
+) {
+    let mut store = world.open();
+    let report = store.verify_all().unwrap();
+    assert!(report.ok(), "{when}: {report:?}");
+    drop(store);
+    assert_eq!(&seen(world), before, "{when}");
+    let mut store = world.open();
+    store.compact().unwrap();
+    assert_clean(&mut store);
+    drop(store);
+    assert_eq!(&seen(world), before, "{when}, compacted again");
+}
+
+#[test]
+fn a_crash_at_any_step_of_a_compaction_loses_nothing() {
+    let world = World::new();
+    churned(&world, 60);
+    let dir = world.dir(TENANT);
+    let start = snapshot(&dir);
+    let anchors = world.saved_anchors();
+    let before = seen(&world);
+    for point in [
+        "compact-staged-text",
+        "compact-staged",
+        "compact-committed",
+        "compact-mid-apply",
+        "compact-slots-moved",
+        "compact-text-replaced",
+        "compact-edges-replaced",
+    ] {
+        restore(&dir, &start);
+        world.put_anchors(&anchors);
+        assert!(crash(&world, "compact", point), "never reached {point}");
+        assert_compaction_lost_nothing(&world, &before, point);
+    }
+}
+
+#[test]
+fn killing_a_compaction_at_any_moment_loses_nothing() {
+    let world = World::new();
+    churned(&world, 150);
+    let dir = world.dir(TENANT);
+    let start = snapshot(&dir);
+    let anchors = world.saved_anchors();
+    let before = seen(&world);
+    let put_back = || {
+        restore(&dir, &start);
+        world.put_anchors(&anchors);
+    };
+
+    let child = |delay: Option<Duration>| {
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash_child", "--nocapture", "--test-threads=1"])
+            .env("ICARUS_TEST_ROOT", world.root.path())
+            .env("ICARUS_TEST_OP", "compact-announced")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(process.stdout.take().unwrap()).lines();
+        assert!(
+            out.by_ref()
+                .map_while(Result::ok)
+                .any(|line| line == "ready"),
+            "the child could not open the store"
+        );
+        let started = Instant::now();
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+            let _ = process.kill();
+        } else {
+            // Read on until the compaction is over.
+            let _ = out.by_ref().map_while(Result::ok).count();
+        }
+        let took = started.elapsed();
+        let status = process.wait().unwrap();
+        (status.success(), took)
+    };
+
+    let (finished, whole) = child(None);
+    assert!(finished);
+    let trials = 24;
+    let mut cut_short = 0;
+    for trial in 0..trials {
+        put_back();
+        let (finished, _) = child(Some(whole * trial / trials));
+        cut_short += u32::from(!finished);
+        assert_compaction_lost_nothing(&world, &before, &format!("kill {trial}"));
+    }
+    assert!(cut_short > trials / 4, "only {cut_short} kills landed");
 }
 
 // --- the audit log and the rollback anchor ----------------------------------------------------

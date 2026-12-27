@@ -59,14 +59,16 @@ test('a running daemon signs only for a caller that presents the passphrase', as
     assert.notEqual(wrong.status, 0, wrong.out);
     assert.match(wrong.out, /ICARUS_VAULT_WRONG_SECRET/);
 
-    const check = await cli(home, ['verify', '--org', 'p']); // reading and checking need no passphrase
-    assert.equal(check.status, 0, check.out);
-    assert.equal(verified(check.out), 1, check.out);
-
     const again = await cli(home, ['save', 'synthetic second memory', '--org', 'p'], { ICARUS_PASSPHRASE: PASSPHRASE });
     assert.equal(again.status, 0, again.out);
     assert.equal(Number(readFileSync(join(home, 'daemon.pid'), 'utf8')), pid, 'same daemon throughout');
-    assert.equal(verified((await cli(home, ['verify', '--org', 'p'])).out), 2);
+
+    // Reading and checking need no passphrase. A check reads what is on disk, so it stops the daemon
+    // first: ask for it only after the pid has been compared.
+    const check = await cli(home, ['verify', '--org', 'p']);
+    assert.equal(check.status, 0, check.out);
+    assert.equal(verified(check.out), 2, check.out);
+
     assert.ok(!readFileSync(join(home, 'daemon.token'), 'utf8').includes(PASSPHRASE));
   } finally {
     await tearDown(home);

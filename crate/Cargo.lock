@@ -983,6 +983,7 @@ dependencies = [
  "memmap2",
  "mnsw-index",
  "mpq",
+ "mseg",
  "mseg-format",
  "proptest",
  "rayon",

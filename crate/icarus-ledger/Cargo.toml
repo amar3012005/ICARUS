@@ -10,7 +10,7 @@ description = "Every write to an ICARUS store is signed, and logged, before it i
 
 [features]
 # Lets a test process abort at a named point of a write. Never enabled in a release build.
-fault-injection = []
+fault-injection = ["mseg/fault-injection"]
 
 [dependencies]
 mseg = { path = "../mseg" }

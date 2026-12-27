@@ -1037,7 +1037,14 @@ impl SignedShard {
     pub fn compact(&mut self) -> Result<u64> {
         self.writable()?;
         self.checkpoint()?;
-        let reclaimed = self.shard.segment().compact()?;
+        let reclaimed = match self.shard.segment().compact() {
+            Ok(reclaimed) => reclaimed,
+            Err(error) => {
+                // Opening again finishes or discards it; until then nothing more is written.
+                self.broken = true;
+                return Err(error.into());
+            }
+        };
         self.compact_ledger()?;
         Ok(reclaimed)
     }

@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "mseg-bench"
 path = "src/bin/bench.rs"
 
+[features]
+# Lets a test process die at a named point of a compaction. Never enabled in a release build.
+fault-injection = []
+
 [dependencies]
 mseg-format = { path = "../mseg-format" }
 mnsw-index = { path = "../mnsw-index" }
@@ -34,6 +38,7 @@ libc = "=0.2.186"
 fs2 = "=0.4.3"
 
 [dev-dependencies]
+mseg = { path = ".", features = ["fault-injection"] }
 proptest = "=1.5.0"
 tempfile = "=3.13.0"
 
