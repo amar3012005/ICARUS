@@ -775,6 +775,17 @@ function restartUpdatedSession() {
 }
 
 async function run() {
+  const keys = require('./keys.js');
+  try {
+    if (keys.needsPassphrase()) {
+      keys.allowPrompt(true);
+      keys.unlock(loadCfg());
+    }
+  } catch (e) {
+    console.error(`${e.message}\nSaving is off until the keys can be opened; recall works.`);
+  } finally {
+    keys.allowPrompt(false);
+  }
   const cfg = loadCfg();
   const state = {
     org: 'default', transcript: [], input: '', cursor: 0, history: [], historyIdx: -1,

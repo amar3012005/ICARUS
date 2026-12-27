@@ -22,12 +22,13 @@ const {
   hivemindIngestDir,
   richOrgStats,
   deleteOrgShard,
+  verifySlot,
 } = require('./cli-lib.js');
 
 // Bump only when the daemon RPC contract changes incompatibly.  A CLI must never reuse an
 // older daemon simply because its /health endpoint answers: old daemons may ignore the
 // repository-scoped cfg sent over RPC and silently route a save to a different shard.
-const DAEMON_PROTOCOL = 3;
+const DAEMON_PROTOCOL = 4;
 
 const DEFAULT_PORT = Number(process.env.ICARUS_DAEMON_PORT || 8137);
 
@@ -65,6 +66,7 @@ async function executeMemoryOperation(operation, args = {}, cfg) {
   const org = opOrg(args);
   switch (operation) {
     case 'status': return statusReport(cfg);
+    case 'verify_slot': return verifySlot(args.slot_id, cfg, org);
     case 'rich_org_stats': return richOrgStats(org, cfg);
     case 'delete_org': return deleteOrgShard(cfg, org);
     case 'ingest': return ingestDir(args.dir, org, cfg);

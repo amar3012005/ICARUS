@@ -8,7 +8,7 @@ The values are copied unchanged; only cases are dropped. See README.md for the u
 import json
 import sys
 
-PARAMS = {"ML-DSA-65", "ML-DSA-87", "ML-KEM-768", "SLH-DSA-SHA2-128s"}
+PARAMS = {"ML-DSA-65", "ML-DSA-87", "ML-KEM-768", "SLH-DSA-SHA2-128s", "SLH-DSA-SHA2-256s"}
 
 
 def acvp(src, dst, name, per_group):

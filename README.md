@@ -20,9 +20,31 @@ Every memory ICARUS writes is signed by default, on both managed and self-host d
 |:--|:--|:--|
 | Memory writes | ML-DSA-65 signature per memory, on by default | FIPS 204 (lattice) |
 | Transport | Hybrid X25519 + ML-KEM-768 key exchange | FIPS 203 (lattice KEM) |
-| Audit trail | SLH-DSA-SHA2-128s hash-chained, append-only | FIPS 205 (hash-based) |
+| Audit trail | Hash-chained, append-only, SLH-DSA-SHA2-256s checkpoints | FIPS 205 (hash-based) |
 | Verification | Public endpoints: `/api/security/pqc` · `/verify-memory` · `/audit-verify` | — |
 
-- **Key separation.** Signing keys live only in the runtime environment, never in the database.
+- **Keys.** Secret keys are stored only encrypted, never in the database.
+
+### Keys: run `icarus init` once
+
+```bash
+icarus init                      # choose where the protecting key comes from; prints a root fingerprint
+icarus key show                  # fingerprint and each tenant's keys
+icarus key rotate --org acme     # new signing key; earlier signatures still verify
+icarus key rewrap --key-source passphrase   # change the passphrase or key source
+```
+
+Nothing can be saved before `icarus init`; keys are never made silently. The vault lives in
+`~/.icarus/keys` and is protected by one of:
+
+| Source | Where the protecting key is | Unattended (MCP server, daemon, CI) |
+|:--|:--|:--|
+| `keychain` | macOS Keychain or Windows Credential Manager | yes |
+| `keyfile` | a file kept apart from the data (`--key-file`, or `ICARUS_KEY_FILE`) | yes |
+| `passphrase` | typed, or `ICARUS_PASSPHRASE` (12 characters or more) | only with `ICARUS_PASSPHRASE` set |
+
+Keep the root fingerprint somewhere else and set `ICARUS_ROOT_FINGERPRINT` to it: a vault that was
+swapped for another one is then refused. Without that pin a swapped vault is not detected.
+If the passphrase or key is lost, existing signatures still verify, but nothing new can be signed.
 
 ## What happens on recall

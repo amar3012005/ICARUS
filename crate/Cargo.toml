@@ -35,3 +35,13 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.ml-dsa]
 opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+# Generic signature code is instantiated where it is called.
+[profile.dev.package.icarus-crypto]
+opt-level = 3

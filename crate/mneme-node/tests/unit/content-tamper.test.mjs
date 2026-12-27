@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { initTestKeys } from '../helpers/test-keys.mjs';
 
 const home = mkdtempSync(join(tmpdir(), 'icarus-tamper-'));
 process.env.ICARUS_HOME = home;
@@ -19,6 +20,7 @@ const lib = require('../../cli-lib.js');
 let nativeOk = true;
 try { require('../../index.js'); } catch (_) { nativeOk = false; }
 const opts = { skip: nativeOk ? false : 'native addon not built for this platform' };
+if (nativeOk) initTestKeys(home);
 
 const MARKER = 'SYNTHETIC-TAMPER-MARKER-7f3a';
 function cfgFor(sub) {

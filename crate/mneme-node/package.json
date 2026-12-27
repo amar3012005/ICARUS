@@ -13,6 +13,7 @@
     "native.js",
     "mneme-cli.js",
     "cli-lib.js",
+    "keys.js",
     "mcp-serve.js",
     "mcp-install.js",
     "mcp-toolkit.js",

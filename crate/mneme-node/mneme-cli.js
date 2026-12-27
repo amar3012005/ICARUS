@@ -19,12 +19,13 @@ function getMnemeStore() { return require('./index.js').MnemeStore; }
 const {
   HOME, CFG_PATH, loadCfg, saveCfg, statusReport, ingestDir, recallQuery, embeddingsConfigured,
   llmConfigured, skillSave, skillList, parseClaudeTranscript,
-  signingEnabled, signingEnforced, verifySlot, checkpointAudit, verifyAuditChain,
+  signingEnabled, signingEnforced, checkpointAudit, verifyAuditChain,
   hivemindConfigured, hivemindIngestDir, formatHivemindProgress, attemptHivemindOAuth,
   DEFAULT_HIVEMIND_AUTH_URL, DEFAULT_HIVEMIND_API_URL,
   ICARUS_VERSION, checkForUpdate, performSelfUpdate, noIngestableFilesReason, HIVEMIND_INGESTABLE_EXTS, pickFolderNative,
   hivemindSaveMemory, saveLocalMemory, saveIntelligentMemory, saveStructuredMemory,
 } = require('./cli-lib.js');
+const keys = require('./keys.js');
 const { callMemory } = require('./daemon-client.js');
 const telemetry = require('./telemetry.js');
 const { c, glyphs, heading, ok, err, bullet, rule, spinnerFrame, colorizeHelp } = require('./theme.js');
@@ -855,8 +856,8 @@ async function cmdStatus(_flags, cfg) {
   console.log(rule());
   console.log(`${c.dim(glyphs.accentBar)} Developer  ${cfg.developer?.signedIn ? c.success('credential stored') : c.dim('not signed in (optional)')}`);
   console.log(`${c.dim(glyphs.accentBar)} HIVEMIND   ${s.hivemindConnected ? c.success('connected') : c.dim('not connected')}`);
-  console.log(`${c.dim(glyphs.accentBar)} Signing    ${signingEnabled(cfg) ? c.success(signingEnforced(cfg) ? 'ML-DSA-65 (FIPS 204), enforced (fail-closed)' : 'ML-DSA-65 (FIPS 204), on') : c.dim('disabled')}`);
-  console.log(`${c.dim(glyphs.accentBar)} Audit      ${c.success('SLH-DSA-SHA2-128s (FIPS 205), on')} ${c.dim('— icarus audit checkpoint/verify')}`);
+  console.log(`${c.dim(glyphs.accentBar)} Signing    ${signingEnabled(cfg) ? keys.exists() ? c.success(signingEnforced(cfg) ? 'ML-DSA (FIPS 204), enforced (fail-closed)' : 'ML-DSA (FIPS 204), on') : c.dim(`no keys yet. Run: icarus init`) : c.dim('disabled')}`);
+  console.log(`${c.dim(glyphs.accentBar)} Audit      ${c.success('SLH-DSA-SHA2-256s (FIPS 205) checkpoints')} ${c.dim('— icarus audit checkpoint/verify')}`);
   if (!s.shards.length) return console.log(c.dim(`\nno shards yet — run: ${c.command('icarus ingest <dir> --org <name>')}`));
   console.log(`\n${c.system(glyphs.diamond)} ${heading('shards')}`);
   for (const sh of s.shards) {
@@ -1225,6 +1226,71 @@ async function cmdSkill(flags, cfg) {
   throw new Error('usage: icarus skill <save [file] --org <name> | list --org <name>>');
 }
 
+const SOURCE_NOTES = {
+  keychain: 'the key store of this computer',
+  keyfile: 'a key file kept apart from your data',
+  passphrase: 'a passphrase you type, or set in ICARUS_PASSPHRASE',
+};
+
+/** `icarus init` asks for the key source; a script names it with --key-source. */
+async function chooseKeySource(flags) {
+  if (flags['key-source']) return flags['key-source'];
+  if (flags['key-file']) return 'keyfile';
+  const offered = keys.KEY_SOURCES.filter((s) => s !== 'keychain' || keys.keychainSupported());
+  if (!process.stdin.isTTY) {
+    throw new Error(`choose a key source: icarus init --key-source <${offered.join('|')}>`);
+  }
+  console.log(`${c.bold('Where should the key that protects your signing keys come from?')}`);
+  offered.forEach((s, i) => console.log(`  ${i + 1}. ${s}  ${c.dim(SOURCE_NOTES[s])}${i === 0 ? c.dim(' (recommended)') : ''}`));
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await new Promise((resolve) => rl.question(`choose 1-${offered.length} [1]: `, resolve));
+  rl.close();
+  const picked = offered[(answer.trim() ? Number(answer) : 1) - 1];
+  if (!picked) throw new Error('no key source chosen; nothing was created');
+  return picked;
+}
+
+async function cmdInit(flags, cfg) {
+  if (keys.exists()) {
+    throw new Error(`keys already exist (${c.path(keys.KEYS_DIR)}). See them with: icarus key show`);
+  }
+  const report = keys.init(cfg, { source: await chooseKeySource(flags), keyFile: flags['key-file'] });
+  console.log(ok(`keys created, protected by ${SOURCE_NOTES[report.source]}.`));
+  console.log(`  root fingerprint: ${report.fingerprint}`);
+  if (report.keyFile) console.log(`  key file: ${report.keyFile}`);
+  if (report.removedLegacySecrets.length) {
+    console.log(`  removed the unprotected secret keys of the old version: ${report.removedLegacySecrets.join(', ')} (old signatures still verify)`);
+  }
+  console.log(c.dim('  Write the fingerprint down somewhere else. Set ICARUS_ROOT_FINGERPRINT to it, and a replaced key vault is refused.'));
+  if (report.source === 'keyfile') console.log(c.dim('  Keep a copy of the key file apart from your data. Without it no new record can be signed.'));
+}
+
+function cmdKey(flags, cfg) {
+  const sub = flags._[0];
+  if (sub === 'show') {
+    const s = keys.status();
+    if (!s) return console.log(c.dim(`no keys yet. Run: ${c.command('icarus init')}`));
+    console.log(`root fingerprint: ${s.fingerprint}${s.pinned ? c.dim('  (pinned)') : ''}`);
+    console.log(`protected by:     ${SOURCE_NOTES[s.source]}${s.keyFile ? `  ${s.keyFile}` : ''}`);
+    for (const [tenant, list] of Object.entries(s.tenants)) {
+      for (const k of list) console.log(`  ${tenant.padEnd(24)} ${k.alg}  ${k.keyId}  ${k.active ? c.success('active') : c.dim('retired, still verifies')}`);
+    }
+    return;
+  }
+  if (sub === 'rotate') {
+    if (!flags.org) throw new Error('usage: icarus key rotate --org <name> [--alg ML-DSA-87]');
+    const id = keys.rotate(cfg, flags.org, flags.alg);
+    return console.log(ok(`new signing key ${id} for "${c.path(flags.org)}". Earlier signatures still verify with the retired key.`));
+  }
+  if (sub === 'rewrap') {
+    const result = keys.rewrap(cfg, { source: flags['key-source'], keyFile: flags['key-file'] });
+    console.log(ok(`keys are now protected by ${SOURCE_NOTES[result.source]}. The signing keys themselves did not change.`));
+    if (result.keyFile) console.log(`  key file: ${result.keyFile}`);
+    return;
+  }
+  throw new Error('usage: icarus key <show|rotate --org <name>|rewrap [--key-source <source>]>');
+}
+
 // `icarus verify` — independent proof that a memory hasn't been tampered with since it was
 // written: re-derives the same canonical payload (slot id + current stored text) and checks it
 // against the recorded ML-DSA-65 signature. Reports one of three real states, not just a
@@ -1232,18 +1298,18 @@ async function cmdSkill(flags, cfg) {
 // signature present and valid, or signature present but the content no longer matches it — the
 // last case is the one that actually matters (real tamper detection, verified in this session
 // by rewriting a slot's stored text directly and confirming this goes invalid).
-function cmdVerify(flags, cfg) {
+async function cmdVerify(flags, cfg) {
   const org = flags.org || 'default';
   const slotId = Number(flags._[0]);
   if (!Number.isInteger(slotId) || slotId < 0) throw new Error('usage: icarus verify <slot_id> --org <name>');
-  const r = verifySlot(slotId, cfg, org);
+  const r = await callMemory('verify_slot', { slot_id: slotId, org }, cfg);
   if (!r.signed) return console.log(c.dim(`slot ${slotId} in "${org}": no signature recorded (written before signing was enabled, or signing was off).`));
   if (r.valid) return console.log(ok(`slot ${c.path(slotId)} in "${c.path(org)}": signature valid (signed ${r.signedAt}).`));
   console.log(err(`slot ${c.path(slotId)} in "${c.path(org)}": signature ${c.bold('INVALID')} — content does not match what was signed at ${r.signedAt}.`));
   process.exitCode = 1;
 }
 
-// `icarus audit checkpoint|verify` — the hash-chain audit trail (SLH-DSA-SHA2-128s, FIPS 205),
+// `icarus audit checkpoint|verify` — the hash-chain audit trail (SLH-DSA checkpoints, FIPS 205),
 // a DIFFERENT property from `icarus verify` above: that checks one memory's content against its
 // own signature; this checks that the SEQUENCE of write events hasn't been edited, reordered, or
 // had entries spliced out — real tamper detection verified this session by deleting an audit
@@ -1486,7 +1552,11 @@ async function main() {
       await require('./tui.js').run();
       return;
     }
+    // Only a command a person typed may ask for a passphrase.
+    keys.allowPrompt(process.stdin.isTTY && process.stderr.isTTY && !['mcp-serve', 'daemon', 'hook', 'mcp'].includes(cmd));
     switch (cmd) {
+      case 'init': await cmdInit(flags, cfg); break;
+      case 'key': cmdKey(flags, cfg); break;
       case 'ingest': await cmdIngest(flags, cfg); break;
       case 'recall': await cmdRecall(flags, cfg); break;
       case 'save': await cmdSave(flags, cfg); break;
@@ -1531,7 +1601,7 @@ async function main() {
       case 'learn': await cmdHarnessSkill(flags, 'learn'); break;
       case 'graph': await require('./graph.js').run(flags); break;
       case 'skill': await cmdSkill(flags, cfg); break;
-      case 'verify': cmdVerify(flags, cfg); break;
+      case 'verify': await cmdVerify(flags, cfg); break;
       case 'audit': cmdAudit(flags, cfg); break;
       case 'update': await cmdUpdate(flags, cfg); break;
       default:
@@ -1736,14 +1806,21 @@ async function main() {
                                         its MCP registration from Claude Code/Cursor/Codex. Shows
                                         exactly what will be removed and asks first, unless
                                         --yes. Not reversible — ingested data goes with it.
-  icarus verify <slot_id> --org <name> check a memory's ML-DSA-65 (FIPS 204) signature against
-                                        its current stored content — real tamper detection, not
-                                        just a checksum. Every icarus ingest signs on by default;
-                                        keys live at ~/.icarus/keys (0600), generated on first use.
-  icarus audit checkpoint --org <name> sign the audit trail's current tip with SLH-DSA-SHA2-128s
-                                        (FIPS 205) — a real, separate algorithm from icarus verify
-                                        above, attesting the SEQUENCE of writes hasn't been
-                                        edited/reordered/spliced, not just one memory's content.
+  icarus init [--key-source keychain|keyfile|passphrase] [--key-file <path>]
+                                        make the signing keys and print the root fingerprint.
+                                        Needed once, before the first save. Keys are stored
+                                        encrypted in ~/.icarus/keys.
+  icarus key show                       fingerprint, key source and every tenant's keys
+  icarus key rotate --org <name> [--alg ML-DSA-87]
+                                        new signing key; earlier signatures still verify
+  icarus key rewrap [--key-source <source>] [--key-file <path>]
+                                        change the passphrase or where the key comes from
+  icarus verify <slot_id> --org <name> check a memory's ML-DSA (FIPS 204) signature against its
+                                        current stored content.
+  icarus audit checkpoint --org <name> sign the audit trail's current tip with SLH-DSA-SHA2-256s
+                                        (FIPS 205) — a separate key and algorithm from icarus
+                                        verify above, attesting the SEQUENCE of writes hasn't
+                                        been edited, reordered or spliced.
   icarus audit verify --org <name>     replay the full hash chain from genesis + verify the
                                         latest checkpoint's signature. Reports exactly where a
                                         broken chain diverges, and how many entries since the
@@ -1754,7 +1831,8 @@ async function main() {
   only on small/medium shards (recall_pq loses to HNSW's query latency as shard size grows).
   Good fit: shards you rebuild often. Run train-pq once first, or --pq errors with that reminder.
 
-  env: OPENROUTER_API_KEY (embeddings + memory generation, optional — see connect-embeddings/connect-llm)
+  env: ICARUS_PASSPHRASE, ICARUS_KEY_FILE, ICARUS_ROOT_FINGERPRINT (opening and pinning the keys)
+       OPENROUTER_API_KEY (embeddings + memory generation, optional — see connect-embeddings/connect-llm)
        ANTHROPIC_API_KEY (memory generation via Anthropic's own API instead — see connect-llm)
        LITELLM_API_KEY / LITELLM_BASE_URL (embeddings via your own LiteLLM/blaiq gateway instead)
        ICARUS_HOME (default ~/.icarus)`));
@@ -1774,7 +1852,8 @@ async function main() {
     }
   } catch (e) {
     console.error(err(e.message));
-    process.exit(1);
+    // 4: the passphrase or key file does not open the keys.
+    process.exit(/ICARUS_VAULT_WRONG_SECRET/.test(e.message) ? 4 : 1);
   }
 }
 

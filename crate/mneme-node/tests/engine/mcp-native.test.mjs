@@ -9,6 +9,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { initTestKeys } from '../helpers/test-keys.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = join(HERE, '..', '..', 'mneme-cli.js');
@@ -90,6 +91,7 @@ afterEach(stopChildren);
 
 function startMcp(env) {
   mkdirSync(env.ICARUS_HOME, { recursive: true });
+  initTestKeys(env.ICARUS_HOME);
   const child = spawn(process.execPath, [CLI, 'mcp-serve'], {
     cwd: env.ICARUS_HOME,
     env: { ...process.env, NO_COLOR: '1', ICARUS_MCP_LEGACY_TOOLS: '1', ...env },

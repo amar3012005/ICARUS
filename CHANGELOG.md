@@ -11,12 +11,20 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
 ### Breaking
 - Building from source now needs **Rust 1.89+** (was 1.77+).
 - The Python wheel now needs **Python 3.9+** (`abi3-py39`, was 3.8), after the move to pyo3 0.30.
+- **Run `icarus init` before saving.** Keys are no longer generated on first use.
+- **The old unencrypted secret keys in `~/.icarus/keys` are destroyed** when the vault is made.
+  Old signatures still verify, but an older ICARUS version cannot sign with this home again.
+- A signature that cannot be made is now an error, not a silently unsigned record.
+- Audit checkpoints are signed with SLH-DSA-SHA2-256s (was 128s).
+- The Node addon no longer exports functions that hand out or accept raw secret keys.
 
 ### Changed
 - Updated the Rust and Node dependencies, including fixes for published advisories.
 - No crate is published to crates.io (`publish = false`).
 
 ### Added
+- Encrypted key vault with `icarus init`, `icarus key show|rotate|rewrap`, three key sources
+  (OS key store, key file, passphrase) and a root fingerprint you can pin.
 - `icarus-crypto` crate with known-answer tests for ML-DSA-65/87 (FIPS 204), ML-KEM-768
   (FIPS 203), SLH-DSA-SHA2-128s (FIPS 205), AES-256-GCM-SIV and HKDF-SHA-384, run against the
   public NIST ACVP and Wycheproof vectors. This checks the implementations we depend on against

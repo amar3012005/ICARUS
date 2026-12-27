@@ -10,7 +10,7 @@ const crypto = require('crypto');
 // Lazy: some callers of this module (icarus mcp install, icarus status) never touch a shard,
 // so they must not be forced to load the native addon just because this file was required.
 function getMnemeStore() { return require('./index.js').MnemeStore; }
-function getNative() { return require('./native.js'); }
+const keys = require('./keys.js');
 
 // A shard takes an exclusive flock for the lifetime of its open handle. Each `icarus` CLI
 // invocation is a short-lived process — one open, one command, process exits, lock releases
@@ -148,10 +148,7 @@ const SKILLS_DIR = path.join(HOME, 'skills');
 // Deliberately simpler key handling than a multi-tenant server: this is a single-user local CLI,
 // so ONE keypair lives at ~/.icarus/keys, generated transparently on first use — no signup, no
 // network, no manual `icarus keygen` step required for the "on by default" property to hold.
-const SIGN_KEYS_DIR = path.join(HOME, 'keys');
-const SIGNING_KEY_PATH = path.join(SIGN_KEYS_DIR, 'ml-dsa-sk');
-const VERIFYING_KEY_PATH = path.join(SIGN_KEYS_DIR, 'ml-dsa-pk');
-
+const SIGN_KEYS_DIR = keys.KEYS_DIR;
 function signaturesPath(cfg, org) {
   return path.join(cfg.dataRoot, org, 'signatures.jsonl');
 }
@@ -169,25 +166,6 @@ function signingEnabled(cfg) {
   return !(cfg.signing && cfg.signing.disabled);
 }
 
-/** Load the local ML-DSA-65 keypair, generating one on first use. The signing key file is
- * written 0600 (owner read/write only) — the same "secret key never leaves this machine, DB
- * compromise != forgery" property the production design documents, scaled down to "this
- * machine's disk, not a database anyone else can dump." Returns {signingKey, verifyingKey} as
- * Buffers. */
-function ensureSigningKeys() {
-  if (fs.existsSync(SIGNING_KEY_PATH) && fs.existsSync(VERIFYING_KEY_PATH)) {
-    return {
-      signingKey: fs.readFileSync(SIGNING_KEY_PATH),
-      verifyingKey: fs.readFileSync(VERIFYING_KEY_PATH),
-    };
-  }
-  const kp = getNative().generateSigningKeypair();
-  fs.mkdirSync(SIGN_KEYS_DIR, { recursive: true });
-  fs.writeFileSync(SIGNING_KEY_PATH, kp.signingKey, { mode: 0o600 });
-  fs.writeFileSync(VERIFYING_KEY_PATH, kp.verifyingKey, { mode: 0o644 });
-  return { signingKey: kp.signingKey, verifyingKey: kp.verifyingKey };
-}
-
 /** The exact bytes that get signed — MUST match between signSlot() and verifySlot(), and
  * changing this format later invalidates every existing signature (a real, honest tradeoff of
  * "the signature proves this exact text belongs to this exact slot," not something to change
@@ -197,26 +175,26 @@ function canonicalPayload(slotId, text) {
   return Buffer.from(`slot:${slotId}\n${text}`, 'utf8');
 }
 
-/** Sign slot `slotId`'s `text` and append the signature to this org's signatures.jsonl. Never
- * throws past logging — signing is a bonus property of a write, not a requirement for it; a
- * signing failure (corrupt key, native module issue) must not turn a successful insert into a
- * failed ingest. This is the SAME fail-open honesty the production design documents for its own
- * signing path, not a weaker version invented for this. */
+/** Refuse a write up front when it could not be signed: no keys, or no way to open them. Keys
+ * are never made silently; `icarus init` makes them. */
+function requireSigner(cfg, org) {
+  if (signingEnabled(cfg)) keys.requireSigner(cfg, org);
+}
+
+/** Sign slot `slotId`'s `text` and append the signature to this org's signatures.jsonl. Fails
+ * closed: a signature that cannot be made is an error, never a quietly unsigned record. */
 function signSlot(slotId, text, cfg, org) {
   try {
-    const { signingKey } = ensureSigningKeys();
-    const payload = canonicalPayload(slotId, text);
-    const signature = getNative().signBytes(signingKey, payload);
-    const line = JSON.stringify({ slot_id: slotId, signature: signature.toString('base64'), signed_at: new Date().toISOString() });
+    const signed = keys.signRecord(cfg, org, canonicalPayload(slotId, text));
+    const line = JSON.stringify({
+      slot_id: slotId, key_id: signed.keyId, alg: signed.alg,
+      signature: signed.signature.toString('base64'), signed_at: new Date().toISOString(),
+    });
     fs.appendFileSync(signaturesPath(cfg, org), line + '\n');
     return true;
   } catch (e) {
-    if (signingEnforced(cfg)) {
-      // Enforce mode is fail-closed: the write is reported as failed, never silently unsigned.
-      throw new Error(`signing enforced: slot ${slotId} could not be signed (${e.message}); memory is stored but UNSIGNED and must be re-signed or removed`);
-    }
-    console.error(`icarus: signing slot ${slotId} failed (${e.message}) — memory stored unsigned.`);
-    return false;
+    const what = signingEnforced(cfg) ? 'signing enforced' : 'signing failed';
+    throw new Error(`${what}: slot ${slotId} could not be signed (${e.message})`);
   }
 }
 
@@ -238,47 +216,23 @@ function verifySlot(slotId, cfg, org) {
   if (!entry) return { signed: false };
   const store = openStore(cfg, org);
   const text = store.slotText(slotId);
-  const { verifyingKey } = ensureSigningKeys();
   const payload = canonicalPayload(slotId, text);
-  // A malformed/corrupted signature (wrong length, bad encoding) is a REAL tamper indicator, not
-  // a bug to surface as an exception — the native layer throws on that (it can't even decode a
-  // Signature struct to compare), caught here so "someone corrupted this record" always reports
-  // as valid:false, the same as "someone changed the text but kept a well-formed signature."
-  let valid;
-  try {
-    valid = getNative().verifyBytes(verifyingKey, payload, Buffer.from(entry.signature, 'base64'));
-  } catch (_) {
-    valid = false;
-  }
-  return { signed: true, valid, signedAt: entry.signed_at };
+  // A malformed signature is simply not valid. A key vault that fails its own checks throws:
+  // tampered keys must not look like one bad record.
+  const valid = keys.verifyRecord(org, entry.key_id, payload, Buffer.from(String(entry.signature || ''), 'base64'));
+  return { signed: true, valid, signedAt: entry.signed_at, keyId: entry.key_id || null };
 }
 
-// Audit trail — SLH-DSA-SHA2-128s (FIPS 205) hash-chained checkpoints over an append-only log of
-// write events. A DIFFERENT property from signSlot()/verifySlot() above: signing proves "this
+// Audit trail — a hash-chained, append-only log of write events with SLH-DSA (FIPS 205) signed
+// checkpoints. A DIFFERENT property from signSlot()/verifySlot() above: signing proves "this
 // memory's content matches what was signed"; the audit trail proves "the SEQUENCE of write
-// events itself hasn't been edited, reordered, or had entries deleted" — e.g. someone splicing
-// out an entire insert event from history, which a per-memory signature alone can't catch (the
-// remaining memories would still verify fine individually). Real crypto library: `slh-dsa`
-// (RustCrypto, same org as `ml-dsa` above) — a SEPARATE algorithm/keypair from the per-memory
-// ML-DSA-65 signing on purpose, so the audit trail's trust doesn't rest on the same cryptographic
-// assumption as the memory signatures it's meant to independently corroborate.
-const AUDIT_SK_PATH = path.join(SIGN_KEYS_DIR, 'slh-dsa-sk');
-const AUDIT_VK_PATH = path.join(SIGN_KEYS_DIR, 'slh-dsa-pk');
+// events itself hasn't been edited, reordered, or had entries deleted". The checkpoint key is a
+// separate key and algorithm from the per-memory ML-DSA signing keys, on purpose, so the two do
+// not rest on the same cryptographic assumption.
 const GENESIS_HASH = '0'.repeat(64);
 
 function auditChainPath(cfg, org) { return path.join(cfg.dataRoot, org, 'audit.jsonl'); }
 function checkpointsPath(cfg, org) { return path.join(cfg.dataRoot, org, 'checkpoints.jsonl'); }
-
-function ensureAuditKeys() {
-  if (fs.existsSync(AUDIT_SK_PATH) && fs.existsSync(AUDIT_VK_PATH)) {
-    return { signingKey: fs.readFileSync(AUDIT_SK_PATH), verifyingKey: fs.readFileSync(AUDIT_VK_PATH) };
-  }
-  const kp = getNative().generateAuditKeypair();
-  fs.mkdirSync(SIGN_KEYS_DIR, { recursive: true });
-  fs.writeFileSync(AUDIT_SK_PATH, kp.signingKey, { mode: 0o600 });
-  fs.writeFileSync(AUDIT_VK_PATH, kp.verifyingKey, { mode: 0o644 });
-  return { signingKey: kp.signingKey, verifyingKey: kp.verifyingKey };
-}
 
 function readJsonl(p) {
   if (!fs.existsSync(p)) return [];
@@ -334,10 +288,12 @@ function checkpointAudit(cfg, org) {
   const entries = readJsonl(auditChainPath(cfg, org));
   if (!entries.length) throw new Error(`org "${org}" has no audit entries yet — nothing to checkpoint`);
   const tip = entries[entries.length - 1];
-  const { signingKey } = ensureAuditKeys();
   const payload = Buffer.from(`checkpoint|${tip.seq}|${tip.hash}`, 'utf8');
-  const signature = getNative().auditSignBytes(signingKey, payload);
-  const record = { seq: tip.seq, hash: tip.hash, signature: signature.toString('base64'), signed_at: new Date().toISOString() };
+  const signed = keys.signCheckpoint(cfg, payload);
+  const record = {
+    seq: tip.seq, hash: tip.hash, key_id: signed.keyId, alg: signed.alg,
+    signature: signed.signature.toString('base64'), signed_at: new Date().toISOString(),
+  };
   fs.appendFileSync(checkpointsPath(cfg, org), JSON.stringify(record) + '\n');
   return record;
 }
@@ -367,14 +323,8 @@ function verifyAuditChain(cfg, org) {
   let checkpoint = null;
   if (checkpoints.length) {
     const cp = checkpoints[checkpoints.length - 1];
-    const { verifyingKey } = ensureAuditKeys();
     const payload = Buffer.from(`checkpoint|${cp.seq}|${cp.hash}`, 'utf8');
-    let sigValid;
-    try {
-      sigValid = getNative().auditVerifyBytes(verifyingKey, payload, Buffer.from(cp.signature, 'base64'));
-    } catch (_) {
-      sigValid = false;
-    }
+    const sigValid = keys.verifyCheckpoint(cp.key_id, payload, Buffer.from(String(cp.signature || ''), 'base64'));
     checkpoint = { seq: cp.seq, signedAt: cp.signed_at, valid: sigValid, unattestedSince: cp.seq + 1, entriesSinceCheckpoint: entries.length - 1 - cp.seq };
   }
   return { entries: entries.length, chainValid, brokenAt, checkpoint };
@@ -898,6 +848,7 @@ function slugFromSkillMd(md) {
  * written path, or null if extraction failed (no provider configured, or the call itself failed
  * — see extractSkill()'s doc comment for why there's no text fallback here). */
 async function skillSave(transcript, org, cfg) {
+  requireSigner(cfg, org);
   const md = await extractSkill(transcript, cfg);
   if (!md) return null;
   const slug = slugFromSkillMd(md);
@@ -1141,6 +1092,7 @@ function noIngestableFilesReason(dir, extSet = INGESTABLE_EXTS) {
  * chunk is persisted regardless: remote vector availability may change ranking quality, never
  * ingest durability. */
 async function ingestDir(dir, org, cfg, onProgress) {
+  requireSigner(cfg, org);
   const store = openStore(cfg, org);
   const files = walkText(dir);
   const vectorMode = embeddingsConfigured(cfg);
@@ -1668,6 +1620,7 @@ async function hivemindSaveMemory(text, org, cfg, opts = {}) {
  * rule ingestDir() already follows) and inserts at LAYER_MEMORY, so it's a normal first-class
  * memory, indistinguishable from anything /ingest already stored. */
 async function saveLocalMemory(text, org, cfg, opts = {}) {
+  requireSigner(cfg, org);
   const store = openStore(cfg, org);
   const hasOwnEmbeddings = embeddingsConfigured(cfg);
   const signMode = signingEnabled(cfg);
@@ -1837,6 +1790,7 @@ function cfgForMemoryScope(cfg, org, opts = {}) {
 
 async function saveStructuredMemory(content, org, cfg, opts = {}) {
   ({ cfg, org } = cfgForMemoryScope(cfg, org, opts));
+  requireSigner(cfg, org);
   const store = openStore(cfg, org);
   const hasOwnEmbeddings = embeddingsConfigured(cfg);
   const id = newMemoryId();
@@ -1928,6 +1882,7 @@ function listStructuredMemories(org, cfg, { tags = [], limit = 20, includeSupers
  * old candidate just fails the liveness check) — exactly the real, built-in HIVEMIND-parity
  * mechanism, not a hand-rolled one. */
 async function updateStructuredMemory(memoryId, patch, org, cfg) {
+  requireSigner(cfg, org);
   const store = openStore(cfg, org);
   const slot = store.findById(memoryId);
   if (slot < 0) throw new Error(`no live memory with id "${memoryId}" in org "${org}"`);
@@ -2120,6 +2075,7 @@ async function mirrorHivemindDocumentLocally(documentId, sourceLabel, org, cfg) 
     .filter((t) => t.trim().length > 20);
   if (!texts.length) return 0;
 
+  requireSigner(cfg, org);
   const store = openStore(cfg, org);
   const signMode = signingEnabled(cfg);
   const zero = new Float32Array(cfg.dim);
@@ -2622,8 +2578,8 @@ module.exports = {
   OPENROUTER_KEYCHAIN_SERVICE, DEFAULT_OPENROUTER_SYNTHESIS_MODEL, openRouterApiKey, setOpenRouterApiKey, resolveSynthesisModel, fetchOpenRouterModels, fetchOpenRouterModel,
   selectOpenRouterModels, reasoningForModel, buildGroundedChatRequest, consumeOpenRouterSse, classifyChatFailure, chatWithOpenRouter, createPersonaSkill, selectPersonaSkill, clearPersonaSkill, activePersonaSkill,
   parseClaudeTranscript, SKILLS_DIR, LAYER_MEMORY, LAYER_EVIDENCE, LAYER_COGNITIVE, LAYER_SKILL,
-  signingEnabled, signingEnforced, ensureSigningKeys, signSlot, verifySlot, canonicalPayload, SIGN_KEYS_DIR,
-  ensureAuditKeys, appendAuditEntry, checkpointAudit, verifyAuditChain,
+  signingEnabled, signingEnforced, requireSigner, signSlot, verifySlot, canonicalPayload, SIGN_KEYS_DIR,
+  appendAuditEntry, checkpointAudit, verifyAuditChain,
   hivemindConfigured, hivemindIngestDir, hivemindUploadFile, hivemindPollJob, formatHivemindProgress, attemptHivemindOAuth,
   hivemindFetchDocumentSegments, mirrorHivemindDocumentLocally, isInaccessibleHivemindDuplicate,
   DEFAULT_HIVEMIND_AUTH_URL, DEFAULT_HIVEMIND_API_URL,

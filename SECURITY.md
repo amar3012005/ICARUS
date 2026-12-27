@@ -23,15 +23,25 @@ signature. The property is *tamper-evidence and authorship*: an attacker who can
 the database cannot forge a record that verifies, because the signing key is never in the
 database.
 
-- Keys live in server environment only — **database compromise is not signature forgery**.
-- Public keys and verification are exposed, so an auditor needs zero trust in the operator.
+- Secret signing keys are stored only encrypted, in a key vault made by `icarus init`: data
+  keys and signing seeds are sealed with AES-256-GCM-SIV under a key that comes from the OS key
+  store, a separate key file, or a passphrase (Argon2id, 64 MiB). Public keys are listed in a
+  bundle signed by an SLH-DSA-SHA2-256s root key.
+- Upgrading from 0.1.x destroys the old unencrypted secret key files after the vault is written.
+  Old signatures still verify against the old public keys.
 
-### Known limitation: signing is fail-open
+### Known limitations of the signing layer
 
-If signing keys are absent, a write **proceeds unsigned** rather than failing. That is a
-deliberate availability choice, and it means *the presence of a shard does not by itself
-prove every record in it was signed*. Verify signatures explicitly if you depend on them.
-An enforce mode (reject unsigned writes) is on the roadmap — see `ROADMAP.md`.
+- **A swapped vault is only detected with the fingerprint pin.** Someone who can write to
+  `~/.icarus/keys` can replace the whole vault with their own. Set `ICARUS_ROOT_FINGERPRINT` to
+  the fingerprint `icarus init` printed, and keep it elsewhere.
+- **A process running as you can use your keys.** With an unattended key source (keychain, key
+  file, `ICARUS_PASSPHRASE`), code running as your user can sign. The vault protects keys at
+  rest, not against a compromised account.
+- **A write and its signature are two steps.** A write is refused up front when the keys cannot
+  be opened. A crash or disk error between storing a record and writing its signature can still
+  leave that record unsigned, so verify explicitly if you depend on it.
+- **Signing can be switched off** with `signing.disabled` in `config.json`.
 
 ### NOT provided
 

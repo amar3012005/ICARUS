@@ -232,70 +232,133 @@ mod ml_kem_fips203 {
 
 mod slh_dsa_fips205 {
     use super::*;
-    use slh_dsa::{Sha2_128s, Signature, SigningKey, VerifyingKey};
+    use slh_dsa::{ParameterSet, Sha2_128s, Sha2_256s, Signature, SigningKey, VerifyingKey};
+
+    // 256s: root and checkpoint keys. 128s: checkpoints written by ICARUS 0.1.x.
+
+    fn keygen<P: ParameterSet>(t: &Value) {
+        let sk = SigningKey::<P>::slh_keygen_internal(
+            &bytes(t, "skSeed"),
+            &bytes(t, "skPrf"),
+            &bytes(t, "pkSeed"),
+        );
+        assert_eq!(sk.to_bytes().as_slice(), bytes(t, "sk"));
+        assert_eq!(sk.as_ref().to_bytes().as_slice(), bytes(t, "pk"));
+    }
+
+    fn siggen<P: ParameterSet>(group: &Value, t: &Value) {
+        let sk = SigningKey::<P>::try_from(bytes(t, "sk").as_slice()).unwrap();
+        let rnd =
+            (!group["deterministic"].as_bool().unwrap()).then(|| bytes(t, "additionalRandomness"));
+        let sig = sk
+            .try_sign_with_context(&bytes(t, "message"), &bytes(t, "context"), rnd.as_deref())
+            .unwrap();
+        assert!(
+            sig.to_bytes().as_slice() == bytes(t, "signature"),
+            "tcId {}",
+            t["tcId"]
+        );
+    }
+
+    fn sigver<P: ParameterSet>(t: &Value) {
+        let vk = VerifyingKey::<P>::try_from(bytes(t, "pk").as_slice()).unwrap();
+        let accepted =
+            Signature::<P>::try_from(bytes(t, "signature").as_slice()).is_ok_and(|sig| {
+                vk.try_verify_with_context(&bytes(t, "message"), &bytes(t, "context"), &sig)
+                    .is_ok()
+            });
+        assert_eq!(
+            accepted,
+            t["testPassed"].as_bool().unwrap(),
+            "tcId {} ({})",
+            t["tcId"],
+            t["reason"]
+        );
+    }
+
+    type Case = fn(&Value, &Value);
+
+    /// Run every case of a file and return how many there were per parameter set.
+    fn each(name: &str, run_128: Case, run_256: Case) -> (u32, u32) {
+        let (mut small, mut large) = (0, 0);
+        for (g, t) in cases(&load(name)) {
+            match parameter_set(g) {
+                "SLH-DSA-SHA2-128s" => {
+                    run_128(g, t);
+                    small += 1;
+                }
+                "SLH-DSA-SHA2-256s" => {
+                    run_256(g, t);
+                    large += 1;
+                }
+                other => panic!("unexpected {other}"),
+            }
+        }
+        (small, large)
+    }
 
     #[test]
     fn key_generation() {
-        let mut n = 0;
-        for (g, t) in cases(&load("SLH-DSA-keyGen-FIPS205")) {
-            assert_eq!(parameter_set(g), "SLH-DSA-SHA2-128s");
-            let sk = SigningKey::<Sha2_128s>::slh_keygen_internal(
-                &bytes(t, "skSeed"),
-                &bytes(t, "skPrf"),
-                &bytes(t, "pkSeed"),
-            );
-            assert_eq!(sk.to_bytes().as_slice(), bytes(t, "sk"));
-            assert_eq!(sk.as_ref().to_bytes().as_slice(), bytes(t, "pk"));
-            n += 1;
-        }
-        assert_eq!(n, 5);
+        let n = each(
+            "SLH-DSA-keyGen-FIPS205",
+            |_, t| keygen::<Sha2_128s>(t),
+            |_, t| keygen::<Sha2_256s>(t),
+        );
+        assert_eq!(n, (5, 5));
     }
 
     #[test]
     fn signature_generation() {
-        let mut n = 0;
-        for (g, t) in cases(&load("SLH-DSA-sigGen-FIPS205")) {
-            assert_eq!(parameter_set(g), "SLH-DSA-SHA2-128s");
-            let sk = SigningKey::<Sha2_128s>::try_from(bytes(t, "sk").as_slice()).unwrap();
-            let rnd =
-                (!g["deterministic"].as_bool().unwrap()).then(|| bytes(t, "additionalRandomness"));
-            let sig = sk
-                .try_sign_with_context(&bytes(t, "message"), &bytes(t, "context"), rnd.as_deref())
-                .unwrap();
-            assert!(
-                sig.to_bytes().as_slice() == bytes(t, "signature"),
-                "tcId {}",
-                t["tcId"]
-            );
-            n += 1;
-        }
-        assert_eq!(n, 4);
+        let n = each(
+            "SLH-DSA-sigGen-FIPS205",
+            siggen::<Sha2_128s>,
+            siggen::<Sha2_256s>,
+        );
+        assert_eq!(n, (4, 4));
     }
 
     #[test]
     fn signature_verification() {
+        let n = each(
+            "SLH-DSA-sigVer-FIPS205",
+            |_, t| sigver::<Sha2_128s>(t),
+            |_, t| sigver::<Sha2_256s>(t),
+        );
+        assert!(n.0 >= 3 && n.1 >= 3, "{n:?}");
         let file = load("SLH-DSA-sigVer-FIPS205");
-        let mut n = 0;
-        for (g, t) in cases(&file) {
-            assert_eq!(parameter_set(g), "SLH-DSA-SHA2-128s");
-            let vk = VerifyingKey::<Sha2_128s>::try_from(bytes(t, "pk").as_slice()).unwrap();
-            let accepted = Signature::<Sha2_128s>::try_from(bytes(t, "signature").as_slice())
-                .is_ok_and(|sig| {
-                    vk.try_verify_with_context(&bytes(t, "message"), &bytes(t, "context"), &sig)
-                        .is_ok()
-                });
-            assert_eq!(
-                accepted,
-                t["testPassed"].as_bool().unwrap(),
-                "tcId {} ({})",
-                t["tcId"],
-                t["reason"]
-            );
-            n += 1;
+        for set in ["SLH-DSA-SHA2-128s", "SLH-DSA-SHA2-256s"] {
+            for passed in [true, false] {
+                assert!(
+                    cases(&file).any(|(g, t)| parameter_set(g) == set && t["testPassed"] == passed)
+                );
+            }
         }
-        assert!(n >= 3, "only {n} cases");
-        assert!(cases(&file).any(|(_, t)| t["testPassed"] == true));
-        assert!(cases(&file).any(|(_, t)| t["testPassed"] == false));
+    }
+}
+
+mod argon2id_rfc9106 {
+    use argon2::{Algorithm, Argon2, AssociatedData, ParamsBuilder, Version};
+
+    #[test]
+    fn section_5_3() {
+        let params = ParamsBuilder::new()
+            .m_cost(32)
+            .t_cost(3)
+            .p_cost(4)
+            .data(AssociatedData::new(&[4; 12]).unwrap())
+            .output_len(32)
+            .build()
+            .unwrap();
+        let argon =
+            Argon2::new_with_secret(&[3; 8], Algorithm::Argon2id, Version::V0x13, params).unwrap();
+        let mut out = [0u8; 32];
+        argon
+            .hash_password_into(&[1; 32], &[2; 16], &mut out)
+            .unwrap();
+        assert_eq!(
+            hex::encode(out),
+            "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+        );
     }
 }
 

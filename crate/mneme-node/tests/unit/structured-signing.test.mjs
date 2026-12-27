@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { initTestKeys } from '../helpers/test-keys.mjs';
 
 // cli-lib reads ICARUS_HOME at load time: set it before require.
 const home = mkdtempSync(join(tmpdir(), 'icarus-sign-'));
@@ -20,6 +21,7 @@ const lib = require('../../cli-lib.js');
 let nativeOk = true;
 try { require('../../index.js'); } catch (_) { nativeOk = false; }
 const opts = { skip: nativeOk ? false : 'native addon not built for this platform' };
+if (nativeOk) initTestKeys(home);
 
 function cfgFor(sub) {
   const cfg = lib.loadCfg();
@@ -54,12 +56,10 @@ test('signing disabled keeps structured save unsigned (explicit opt-out preserve
   assert.equal(sigLines(cfg, 'sig-org').length, 0);
 });
 
-test.after(() => { rmSync(home, { recursive: true, force: true }); });
 
-import { signingEnabled as _se, signingEnforced as _sf, signSlot as _ss } from '../../cli-lib.js';
-import { test as _t } from 'node:test';
-import _assert from 'node:assert/strict';
-_t('enforce mode overrides disabled and fails closed', () => {
+test('enforce mode overrides disabled and fails closed', () => {
+  const { signingEnabled: _se, signingEnforced: _sf, signSlot: _ss } = lib;
+  const _assert = assert;
   const cfg = { dataRoot: '/nonexistent-icarus-root', signing: { disabled: true, enforce: true } };
   _assert.equal(_sf(cfg), true);
   _assert.equal(_se(cfg), true);
@@ -67,3 +67,5 @@ _t('enforce mode overrides disabled and fails closed', () => {
   const off = { dataRoot: '/nonexistent', signing: { disabled: true } };
   _assert.equal(_se(off), false);
 });
+
+test.after(() => { rmSync(home, { recursive: true, force: true }); });

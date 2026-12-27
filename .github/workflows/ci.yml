@@ -261,7 +261,9 @@ jobs:
           HOME_DIR="$RUNNER_TEMP/icarus-ci-home"
           bun build --compile ./mneme-cli.js --outfile "$BIN"
           [ "$("$BIN" --version)" = "$(tr -d '[:space:]' < ../../VERSION)" ]
+          ICARUS_HOME="$HOME_DIR" "$BIN" init --key-source keyfile --key-file "$RUNNER_TEMP/icarus-ci.key"
           ICARUS_HOME="$HOME_DIR" "$BIN" save "compiled binary native shard round trip" --org ci-e2e
+          ICARUS_HOME="$HOME_DIR" "$BIN" verify 0 --org ci-e2e | grep -F "signature valid"
           ICARUS_HOME="$HOME_DIR" "$BIN" recall "compiled binary native shard" --org ci-e2e | grep -Fi "compiled binary native shard round trip"
           # Run graph construction with the source SQL.js WASM hidden. A compiled artifact that
           # accidentally retains an absolute CI checkout path would otherwise pass here and fail

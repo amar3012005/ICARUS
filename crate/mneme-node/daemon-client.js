@@ -8,10 +8,11 @@ const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
 const { HOME } = require('./cli-lib.js');
+const keys = require('./keys.js');
 
 // Keep this in lockstep with daemon.js.  It intentionally lives here too so this client can
 // reject an old daemon before issuing any request that carries repository-local memory state.
-const DAEMON_PROTOCOL = 3;
+const DAEMON_PROTOCOL = 4;
 
 const TOKEN_FILE = 'daemon.token';
 const PORT_FILE = 'daemon.port';
@@ -143,12 +144,26 @@ async function ensureDaemon() {
   throw new Error('ICARUS local daemon did not become ready; inspect ~/.icarus/daemon.log or run `icarus daemon status`');
 }
 
-async function callMemory(operation, args, cfg) {
+async function callMemory(operation, args, cfg, restarted = false) {
+  // The daemon cannot ask for a passphrase, and one is never sent to it. When only this process
+  // can ask for it, do the work here.
+  const unlockHere = () => process.stdin.isTTY && keys.needsPassphrase();
   try {
     const { port, token } = await ensureDaemon();
     const result = await request(port, 'POST', '/rpc', { operation, args, cfg }, token);
     return result.value;
   } catch (error) {
+    if (error?.icarusDaemonResponse && /ICARUS_VAULT_(LOCKED|WRONG_SECRET)/.test(error.message)) {
+      if (!restarted && (process.env.ICARUS_PASSPHRASE || process.env.ICARUS_KEY_FILE)) {
+        await stopDaemon();
+        return callMemory(operation, args, cfg, true);
+      }
+      if (unlockHere()) {
+        await stopDaemon(); // it holds the shard lock
+        const { executeMemoryOperation } = require('./daemon.js');
+        return executeMemoryOperation(operation, args, cfg);
+      }
+    }
     // A daemon that understood the request but rejected the operation must surface that error.
     // Falling back to direct native access in that case races the daemon's open shard handle and
     // turns a useful failure into a misleading `ShardLocked` error.
@@ -163,7 +178,12 @@ async function callMemory(operation, args, cfg) {
 async function stopDaemon() {
   const token = daemonToken();
   const port = Number(fs.existsSync(portPath()) ? fs.readFileSync(portPath(), 'utf8').trim() : 0) || defaultPort();
-  try { await request(port, 'POST', '/shutdown', {}, token); } catch (_) { /* already stopped */ }
+  try { await request(port, 'POST', '/shutdown', {}, token); } catch (_) { return; /* already stopped */ }
+  // Wait until it is gone, so the next caller does not meet its shard lock or its old keys.
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await sleep(50);
+    try { await rawHealth(port, token); } catch (_) { return; }
+  }
 }
 
 module.exports = {
