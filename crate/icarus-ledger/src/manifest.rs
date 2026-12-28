@@ -370,7 +370,13 @@ impl SignedShard {
     /// Compare the store with what its anchor saw.
     pub(crate) fn judge_anchor(&mut self) {
         let status = match self.anchored.clone() {
-            Err(why) => AnchorStatus::NotChecked(format!("the anchor cannot be read: {why}")),
+            Err(unread) if unread.damaged => AnchorStatus::Damaged(format!(
+                "the rollback anchor kept for this store is damaged ({})",
+                unread.why
+            )),
+            Err(unread) => {
+                AnchorStatus::NotChecked(format!("the anchor cannot be read: {}", unread.why))
+            }
             Ok(None) => AnchorStatus::NotChecked("there is no anchor for this store yet".into()),
             Ok(Some(anchored)) => match &self.state {
                 State::Ready => {
@@ -396,7 +402,7 @@ impl SignedShard {
                 ),
             },
         };
-        if let AnchorStatus::RolledBack(why) = &status {
+        if let AnchorStatus::RolledBack(why) | AnchorStatus::Damaged(why) = &status {
             eprintln!("[icarus] warning: rollback: {why} ({})", self.tenant());
         }
         self.rollback = status;

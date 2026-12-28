@@ -959,7 +959,7 @@ pub struct AuditCheck {
 /// What the rollback anchor says.
 #[napi(object)]
 pub struct RollbackCheck {
-    /// `matches`, `rolled_back` or `not_checked`.
+    /// `matches`, `rolled_back`, `damaged` or `not_checked`.
     pub status: String,
     /// The last write the anchor saw, when the store matches it.
     pub write: Option<f64>,
@@ -971,6 +971,7 @@ impl From<&AnchorStatus> for RollbackCheck {
         let (status, write, reason) = match status {
             AnchorStatus::Matches { epoch } => ("matches", Some(*epoch as f64), None),
             AnchorStatus::RolledBack(why) => ("rolled_back", None, Some(why.clone())),
+            AnchorStatus::Damaged(why) => ("damaged", None, Some(why.clone())),
             AnchorStatus::NotChecked(why) => ("not_checked", None, Some(why.clone())),
         };
         RollbackCheck {
@@ -1292,6 +1293,13 @@ impl MnemeStore {
         self.shard
             .anchor_accept(self.signer.as_mut())
             .map_err(reason)
+    }
+
+    /// Why what this store returns is not to be taken as it is, or null. Reading every record
+    /// again is `verify_all`.
+    #[napi]
+    pub fn integrity_warning(&mut self) -> Option<String> {
+        self.shard.integrity_warning()
     }
 
     /// Check every slot of the store against the signature ledger, the audit log and the

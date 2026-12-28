@@ -36,7 +36,8 @@ fn to_py_err<E: std::fmt::Display>(e: E) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
-/// What the rollback anchor says, as `status` (`matches`, `rolled_back` or `not_checked`) with
+/// What the rollback anchor says, as `status` (`matches`, `rolled_back`, `damaged` or
+/// `not_checked`) with
 /// `write` (the last write the anchor saw) or `reason`.
 fn rollback_dict<'py>(py: Python<'py>, status: &AnchorStatus) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
@@ -47,6 +48,10 @@ fn rollback_dict<'py>(py: Python<'py>, status: &AnchorStatus) -> PyResult<Bound<
         }
         AnchorStatus::RolledBack(why) => {
             out.set_item("status", "rolled_back")?;
+            out.set_item("reason", why)?;
+        }
+        AnchorStatus::Damaged(why) => {
+            out.set_item("status", "damaged")?;
             out.set_item("reason", why)?;
         }
         AnchorStatus::NotChecked(why) => {
@@ -155,6 +160,11 @@ impl MnemeStore {
             }
         }
         Ok(out)
+    }
+
+    /// Why what this store returns is not to be taken as it is, or `None`.
+    fn integrity_warning(&mut self) -> Option<String> {
+        self.shard.integrity_warning()
     }
 
     /// Check every slot against the signature ledger, the audit log and the rollback anchor.

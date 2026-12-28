@@ -82,6 +82,29 @@ pub enum AnchorStatus {
     Matches { epoch: u64 },
     /// The store, or its vault, is older than or different from what the anchor saw.
     RolledBack(String),
+    /// An anchor is kept for this store but it is not one ICARUS wrote, so a rollback cannot
+    /// be ruled out.
+    Damaged(String),
+}
+
+/// A kept anchor that could not be used.
+#[derive(Debug, Clone)]
+pub struct Unread {
+    /// The anchor was read and is not an anchor. Otherwise it could not be read at all.
+    pub damaged: bool,
+    pub why: String,
+}
+
+impl From<Error> for Unread {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Invalid(why) => Self { damaged: true, why },
+            other => Self {
+                damaged: false,
+                why: other.to_string(),
+            },
+        }
+    }
 }
 
 impl Default for AnchorStatus {
@@ -197,13 +220,20 @@ impl Slot {
     pub fn read(&self) -> Result<Option<Anchor>> {
         let mut found: Option<Anchor> = None;
         let mut broken = None;
-        let mut take = |bytes: &[u8]| match Anchor::parse(bytes) {
-            Ok(anchor) => {
-                if found.as_ref().is_none_or(|f| anchor.epoch > f.epoch) {
-                    found = Some(anchor);
-                }
+        let mut take = |bytes: &[u8]| {
+            // An empty or zeroed file is what a power cut can leave of an anchor that was not
+            // yet on disk. It says no more than a missing one, and the next write replaces it.
+            if bytes.iter().all(|b| *b == 0 || b.is_ascii_whitespace()) {
+                return;
             }
-            Err(e) => broken = Some(e),
+            match Anchor::parse(bytes) {
+                Ok(anchor) => {
+                    if found.as_ref().is_none_or(|f| anchor.epoch > f.epoch) {
+                        found = Some(anchor);
+                    }
+                }
+                Err(e) => broken = Some(e),
+            }
         };
         if let Some(account) = &self.account {
             if let Ok(bytes) = vault::note_get(account) {

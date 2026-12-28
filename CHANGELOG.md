@@ -8,6 +8,12 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
 
 ## Unreleased
 
+### Fixed
+- A store that cannot be opened or trusted is no longer an empty answer: `recall` fails without
+  the key, and on a damaged or rolled back store it warns, or fails when it has nothing to show.
+- An altered rollback anchor is reported as damaged and stops writes. It was read as no anchor.
+- A missing encrypted chunk file is reported as tampering, not as a disk error.
+
 ### Added
 - `icarus server`: lets someone outside the machine check a store over TLS 1.3 with the hybrid
   X25519MLKEM768 key exchange only. Tokens are per tenant, expire and can be revoked. It also

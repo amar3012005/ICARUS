@@ -96,7 +96,15 @@ files:
   the audit log) in the OS key store on macOS and Windows, and otherwise in a state folder outside
   the data folder (`ICARUS_ANCHOR_DIR`). Someone who can replace both the data folder and the
   anchor can roll back unnoticed. `icarus anchor export` writes a copy to keep elsewhere. With no
-  anchor, verification says "rollback not checked".
+  anchor, verification says "rollback not checked". An anchor that is there but altered counts as
+  damaged: verification fails and writes are refused until a person runs `icarus anchor accept`.
+- **Reading does not check every signature.** What `recall` returns was authenticated when its
+  chunk was decrypted, but the signature ledger, the audit log and the write log are not read
+  again. `recall` warns when it can tell the store is damaged or rolled back, and a damaged store
+  with nothing to show is an error. `icarus verify` checks everything.
+- **A vault entry is checked when it is used.** A change to the key of a tenant you have not opened,
+  or to the checkpoint key, shows only when that key is needed. A damaged checkpoint key does not
+  stop writes: each write after it is due warns that no checkpoint was signed.
 - **Signed is not true.** A signature proves who wrote a record and that it did not change, not
   that what it says is correct.
 - **The search data is derived and not signed**: the graph index, the codebook and the compressed
@@ -131,9 +139,9 @@ both the store and the log back to an earlier write is what the anchor is for.
 Changed data is written as new chunk files, and one rename of the sealed index makes them current.
 A crash at any moment leaves the store as it was before or after that write of the index, and the
 write log brings it up to the last committed write.
-If the last entry of the ledger or the audit log does not read while the write log still holds that
-write, the entry is written again from the write log. The content is the same, and no message is
-shown. The audit checkpoint file is never appended to: it is written whole and renamed into place, so
+An entry of the ledger or the audit log that does not read while the write log still holds its
+write, which can be some way back from the end, is written again from the write log. The content is
+the same, and no message is shown. The audit checkpoint file is never appended to: it is written whole and renamed into place, so
 any byte in it that does not read is reported as tampering.
 
 Builds before 0.2.0 moved the record offsets first. If one was stopped, it left `shard.txt.compact`

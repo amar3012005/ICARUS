@@ -38,6 +38,7 @@ use mseg::{Filter, Form, Hit, MemoryInput, Segment, Shard, SlotImage, MAX_LAYER,
 use mseg_format::{EDGE_NONE, EDGE_UPDATES, SENTINEL_U32};
 use zeroize::Zeroizing;
 
+use anchor::Unread;
 pub use anchor::{Anchor, AnchorPlace, AnchorStatus};
 pub use backup::restore_backup;
 pub use error::{Error, Result};
@@ -130,7 +131,10 @@ impl Report {
             && self.unsigned.is_empty()
             && self.failures.is_empty()
             && self.audit.as_ref().is_none_or(|a| a.failures.is_empty())
-            && !matches!(self.rollback, AnchorStatus::RolledBack(_))
+            && !matches!(
+                self.rollback,
+                AnchorStatus::RolledBack(_) | AnchorStatus::Damaged(_)
+            )
     }
 }
 
@@ -162,7 +166,7 @@ pub struct SignedShard {
     /// Who asks for the writes of this handle, as the audit log records it.
     source: &'static str,
     anchor: anchor::Slot,
-    anchored: std::result::Result<Option<Anchor>, String>,
+    anchored: std::result::Result<Option<Anchor>, Unread>,
     rollback: AnchorStatus,
     /// Set when a failed write left memory and disk apart; only reopening helps.
     broken: bool,
@@ -273,7 +277,7 @@ impl SignedShard {
     /// A handle on the shard of which nothing has been read yet.
     fn around(data_root: &Path, tenant: &str, shard: Shard, keys: KeyLocation) -> Self {
         let anchor = anchor::Slot::of(&keys.anchors, data_root, tenant);
-        let anchored = anchor.read().map_err(|e| e.to_string());
+        let anchored = anchor.read().map_err(Unread::from);
         Self {
             shard,
             keys,
@@ -321,7 +325,7 @@ impl SignedShard {
         self.head_then = None;
         self.unchecked_head = None;
         self.checkpointed = 0;
-        self.anchored = self.anchor.read().map_err(|e| e.to_string());
+        self.anchored = self.anchor.read().map_err(Unread::from);
         self.rollback = AnchorStatus::default();
         self.broken = false;
     }
@@ -374,7 +378,10 @@ impl SignedShard {
             // Nothing signed here: a new store, one whose creation was interrupted, or one of
             // an earlier ICARUS.
             (false, false) if self.slot_count() == 0 => {
-                if matches!(self.anchored, Ok(Some(_))) {
+                if matches!(
+                    self.anchored,
+                    Ok(Some(_)) | Err(Unread { damaged: true, .. })
+                ) {
                     self.state = State::Absent;
                     return Ok(());
                 }
@@ -761,18 +768,45 @@ impl SignedShard {
         Ok(false)
     }
 
+    /// Nothing is written over a store its anchor speaks against.
+    pub(crate) fn anchor_allows(&self) -> Result<()> {
+        match &self.rollback {
+            AnchorStatus::RolledBack(why) => Err(Error::RolledBack(format!(
+                "{why}; nothing was written. If this copy was put back on purpose, run: \
+                 icarus anchor accept"
+            ))),
+            AnchorStatus::Damaged(why) => Err(tampered(format!(
+                "{why}; nothing was written. If this copy of the store is right, run: \
+                 icarus anchor accept"
+            ))),
+            AnchorStatus::Matches { .. } | AnchorStatus::NotChecked(_) => Ok(()),
+        }
+    }
+
+    /// Why what this store returns is not to be taken as it is, as far as that can be told
+    /// without reading every record again (`verify_all` does that). It starts with the code
+    /// of the error a write would get. `None` when nothing is known to be wrong.
+    pub fn integrity_warning(&mut self) -> Option<String> {
+        if let Err(e) = self.check_head() {
+            return Some(e.to_string());
+        }
+        if let State::Damaged(why) = &self.state {
+            return Some(tampered(why.clone()).to_string());
+        }
+        match &self.rollback {
+            AnchorStatus::RolledBack(why) => Some(Error::RolledBack(why.clone()).to_string()),
+            AnchorStatus::Damaged(why) => Some(tampered(why.clone()).to_string()),
+            AnchorStatus::Matches { .. } | AnchorStatus::NotChecked(_) => None,
+        }
+    }
+
     fn writable(&self) -> Result<()> {
         if self.broken {
             return Err(Error::Io(
                 "an earlier write failed part way; open the store again".into(),
             ));
         }
-        if let AnchorStatus::RolledBack(why) = &self.rollback {
-            return Err(Error::RolledBack(format!(
-                "{why}; nothing was written. If this copy was put back on purpose, run: \
-                 icarus anchor accept"
-            )));
-        }
+        self.anchor_allows()?;
         match &self.state {
             State::Ready if !self.is_sealed() => Err(Error::NeedsMigration),
             State::Ready => Ok(()),

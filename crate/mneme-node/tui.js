@@ -1081,6 +1081,7 @@ async function dispatch(line, state, cfg) {
         : hits[0]?.mode === 'hybrid' ? c.dim(' (parallel hybrid, RRF-merged — too few candidates to rerank)')
         : '';
       out(state, `\n${heading(`top ${hits.length}`)}${modeLabel}\n`);
+      for (const warning of new Set(hits.map((h) => h.warning).filter(Boolean))) out(state, err(`do not rely on these results: ${warning}. Check with: icarus verify --org ${org}`));
       hits.forEach((h, i) => out(state, `  ${c.dim(String(i + 1).padStart(2))} ${c.assistant(glyphs.promptArrow)} ${c.model(`[${h.score.toFixed(4)}]`)} ${h.text.replace(/\s+/g, ' ').slice(0, 140)}`));
       break;
     }

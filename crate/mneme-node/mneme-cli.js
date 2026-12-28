@@ -886,6 +886,9 @@ async function cmdRecall(flags, cfg) {
     : hits[0]?.mode === 'hybrid' ? c.dim(' (parallel hybrid: dense + lexical, RRF-merged — too few candidates to rerank)')
     : '';
   console.log(`\n${heading(`top ${hits.length}`)} for "${c.fg(q)}"${modeLabel}:\n`);
+  for (const warning of new Set(hits.map((h) => h.warning).filter(Boolean))) {
+    console.error(err(`do not rely on these results: ${warning}. Check with: icarus verify --org ${org}`));
+  }
   hits.forEach((h, i) => {
     const txt = h.text.replace(/\s+/g, ' ').slice(0, 160);
     console.log(`  ${c.dim(String(i + 1).padStart(2))} ${c.assistant(glyphs.promptArrow)} ${c.model(`[${h.score.toFixed(4)}]`)} ${txt}`);
@@ -1384,12 +1387,18 @@ async function cmdVerify(flags, cfg) {
   process.exitCode = 2;
 }
 
-/** One line on what the rollback anchor says. Returns 3 when the store is older than it. */
+/** One line on what the rollback anchor says. Returns 3 when the store is older than it, and 2
+ * when the anchor kept for it was altered or damaged. */
 function printRollback(org, rollback) {
   if (rollback.status === 'rolled_back') {
     console.log(err(`store "${c.path(org)}" was ${c.bold('ROLLED BACK')}: ${rollback.reason}.`));
     console.log(c.dim(`  Writing is refused. If this copy was put back on purpose: icarus anchor accept --org ${org}`));
     return 3;
+  }
+  if (rollback.status === 'damaged') {
+    console.log(err(`store "${c.path(org)}": ${rollback.reason}, so a rollback cannot be ruled out.`));
+    console.log(c.dim(`  Writing is refused. If this copy of the store is right: icarus anchor accept --org ${org}`));
+    return 2;
   }
   if (rollback.status === 'matches') console.log(c.dim(`  not rolled back: at or after write ${rollback.write}, the last one its anchor saw.`));
   else console.log(c.dim(`  rollback not checked: ${rollback.reason}.`));
@@ -1428,7 +1437,7 @@ async function verifyWholeStore(org, cfg, anchorFile) {
     }
   }
   const tampered = !!r.storeError || r.failures.length > 0 || r.unsigned.length > 0
-    || r.legacy || (r.audit?.failures.length > 0);
+    || r.legacy || (r.audit?.failures.length > 0) || rolledBack === 2;
   if (tampered) {
     console.log(err(`store "${c.path(org)}" did ${c.bold('NOT')} verify.`));
     process.exitCode = 2;

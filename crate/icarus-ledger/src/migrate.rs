@@ -31,8 +31,8 @@ use zeroize::Zeroizing;
 
 use crate::audit::Op;
 use crate::{
-    anchor, backup, fault, files, random_id, tampered, AnchorPlace, AnchorStatus, Change, Error,
-    KeyLocation, RecordSigner, Result, SignedShard, SlotStatus, State,
+    anchor, backup, fault, files, random_id, tampered, AnchorPlace, Change, Error, KeyLocation,
+    RecordSigner, Result, SignedShard, SlotStatus, State,
 };
 
 pub(crate) const SIGNATURES: &str = "signatures.jsonl";
@@ -298,12 +298,7 @@ impl SignedShard {
                 "an earlier write failed part way; open the store again".into(),
             ));
         }
-        if let AnchorStatus::RolledBack(why) = &self.rollback {
-            return Err(Error::RolledBack(format!(
-                "{why}; nothing was written. If this copy was put back on purpose, run: \
-                 icarus anchor accept"
-            )));
-        }
+        self.anchor_allows()?;
         match &self.state {
             State::Ready | State::Legacy => {}
             State::Damaged(reason) => {

@@ -169,6 +169,17 @@ fn read_at_most(path: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A chunk the index lists. That it is gone is damage to the store, not an error of the disk.
+fn read_chunk(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    let path = dir.join(name);
+    if !path.try_exists()? {
+        return Err(corrupt(format!(
+            "{DIR}/{name} is missing; nothing was changed"
+        )));
+    }
+    read_at_most(&path, CHUNK + seal::OVERHEAD)
+}
+
 /// Is there a sealed store in this shard directory?
 pub(super) fn exists(shard: &Path) -> bool {
     shard.join(DIR).join(INDEX).exists()
@@ -310,7 +321,7 @@ impl Sealed {
                         return Ok(());
                     }
                     let name = file_name(region, n, chunk.generation);
-                    let file = read_at_most(&dir.join(&name), CHUNK + seal::OVERHEAD)?;
+                    let file = read_chunk(&dir, &name)?;
                     if seal::sha384(&file) != chunk.hash {
                         return Err(corrupt(format!(
                             "{DIR}/{name} is not what was written; nothing was changed"
@@ -486,7 +497,7 @@ impl Sealed {
                     continue;
                 }
                 let name = file_name(*region, n, chunk.generation);
-                let file = read_at_most(&self.dir.join(&name), CHUNK + seal::OVERHEAD)?;
+                let file = read_chunk(&self.dir, &name)?;
                 if seal::sha384(&file) != chunk.hash {
                     return Err(corrupt(format!("{DIR}/{name} is not what was written")));
                 }

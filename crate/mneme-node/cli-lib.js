@@ -1244,8 +1244,18 @@ async function recallByTags(query, org, cfg, { requireAnyTags = [], requireAllTa
     .slice(0, limit);
 }
 
+/** Recall from one store. A store that is damaged or rolled back still answers, and says so on
+ * every hit; when it has nothing to show, that is an error and not an empty answer. */
 async function recallQueryOn(query, org, cfg, topK = 5, usePq = false) {
   const store = openStore(cfg, org);
+  const hits = await recallFrom(store, query, cfg, topK, usePq);
+  const warning = store.integrityWarning();
+  if (!warning) return hits;
+  if (!hits.length) throw new Error(warning);
+  return hits.map((h) => ({ ...h, warning }));
+}
+
+async function recallFrom(store, query, cfg, topK, usePq) {
   const hasOwnEmbeddings = embeddingsConfigured(cfg);
   // PQ specifically requires the user's OWN provider — the codebook was trained on cfg.embeddings'
   // own vector space (train_pq itself requires embeddingsConfigured(cfg)), so query vectors for a
@@ -1335,6 +1345,14 @@ async function recallQuery(query, org, cfg, topK = 5, usePq = false, scope = 'al
   }
   const roots = uniqueDataRoots(cfg);
   const byId = new Map();
+  // A store that cannot be opened or trusted is not an empty one. In the store asked for that
+  // fails the recall; in the other lanes it is said on the hits, and fails it if there are none.
+  const refused = [];
+  const lane = (e, asked) => {
+    if (!/ICARUS_(STORE|VAULT|RECORD)_/.test(e?.message || '')) return;
+    if (asked) throw e;
+    refused.push(e);
+  };
   const pushHits = (hits, source, hitOrg) => {
     for (const hit of hits || []) {
       const key = hit.memoryId || `${source}:${hitOrg}:${String(hit.text || '').slice(0, 80)}`;
@@ -1343,21 +1361,24 @@ async function recallQuery(query, org, cfg, topK = 5, usePq = false, scope = 'al
       if (!prev || (tagged.score || 0) > (prev.score || 0)) byId.set(key, tagged);
     }
   };
-  for (const { root, source } of roots) {
+  for (const [index, { root, source }] of roots.entries()) {
     const rootCfg = { ...cfg, dataRoot: root, _singleRoot: true };
     try {
       pushHits(await recallQueryOn(query, org, rootCfg, topK, usePq), source, org);
-    } catch (_) { /* missing shard is empty, not a failure */ }
+    } catch (e) { lane(e, index === 0); }
     const userOrg = userOrgName();
     if (userOrg && userOrg !== org) {
       try {
         pushHits(await recallQueryOn(query, userOrg, rootCfg, topK, usePq), source, userOrg);
-      } catch (_) { /* optional user-org lane */ }
+      } catch (e) { lane(e, false); }
     }
   }
-  return [...byId.values()]
+  const hits = [...byId.values()]
     .sort((a, b) => (b.score || 0) - (a.score || 0))
     .slice(0, topK);
+  if (!refused.length) return hits;
+  if (!hits.length) throw refused[0];
+  return hits.map((h) => ({ ...h, warning: h.warning || refused[0].message }));
 }
 
 // "ICARUS v3" boundary starts here: v2 is the local `.amr` filesystem engine above (its own

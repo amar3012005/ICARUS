@@ -532,6 +532,11 @@ fn a_damaged_ledger_stops_writes_and_is_left_as_it_is() {
         assert!(store.verify_all().unwrap().store_error.is_some(), "{what}");
         assert!(store.insert(&mut vault, mem("x", 1.0)).is_err(), "{what}");
         assert!(store.get(0).is_ok(), "reads still work: {what}");
+        let warning = store.integrity_warning().unwrap();
+        assert!(
+            warning.starts_with("ICARUS_STORE_TAMPERED"),
+            "{what}: {warning}"
+        );
         drop(store);
         assert_eq!(
             fs::read(dir.join("shard.ledger")).unwrap(),
@@ -1313,4 +1318,112 @@ fn the_key_of_another_vault_opens_nothing_and_writes_nothing() {
         assert_eq!(snapshot(&world.dir(TENANT)), before);
         theirs.data_key(TENANT).unwrap();
     }
+}
+
+#[test]
+fn a_damaged_anchor_is_reported_and_never_written_over() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    populate(&mut store, &mut vault);
+    assert_eq!(store.integrity_warning(), None);
+    drop(store);
+    let good = world.saved_anchors();
+    assert_eq!(good.len(), 1);
+    let (path, bytes) = good[0].clone();
+
+    // Any changed byte: never "there is no anchor", and if the store no longer matches what
+    // the file says, nothing is written, over the store or over the file.
+    let mut damaged = 0;
+    for at in 0..bytes.len() {
+        let mut flipped = bytes.clone();
+        flipped[at] ^= 1;
+        fs::write(&path, &flipped).unwrap();
+        let mut store = world.open();
+        match store.rollback().clone() {
+            AnchorStatus::Matches { .. } => continue,
+            AnchorStatus::NotChecked(why) => panic!("byte {at}: {why}"),
+            AnchorStatus::Damaged(_) => damaged += 1,
+            AnchorStatus::RolledBack(_) => {}
+        }
+        assert!(store.integrity_warning().is_some(), "byte {at}");
+        assert!(
+            store.insert(&mut vault, mem("x", 1.0)).is_err(),
+            "byte {at}"
+        );
+        drop(store);
+        assert_eq!(fs::read(&path).unwrap(), flipped, "byte {at}");
+    }
+    // Most changes to the names and quotes leave no anchor at all; most changes to the
+    // values leave one that says something else, which reads as a rollback.
+    assert!(damaged > bytes.len() / 4, "{damaged} of {}", bytes.len());
+
+    // Cut short it is damaged too, also when the store it speaks of is gone.
+    let half = &bytes[..bytes.len() / 2];
+    fs::write(&path, half).unwrap();
+    let mut store = world.open();
+    assert!(matches!(store.rollback(), AnchorStatus::Damaged(_)));
+    assert!(!store.verify_all().unwrap().ok());
+    assert!(matches!(
+        store.insert(&mut vault, mem("x", 1.0)),
+        Err(Error::StoreTampered(_))
+    ));
+    assert!(store
+        .integrity_warning()
+        .unwrap()
+        .starts_with("ICARUS_STORE_TAMPERED"));
+
+    // Accepting is what replaces it.
+    store.anchor_accept(&mut vault).unwrap();
+    store.insert(&mut vault, mem("after", 2.0)).unwrap();
+    drop(store);
+    let mut store = world.open();
+    assert!(matches!(store.rollback(), AnchorStatus::Matches { .. }));
+    assert_eq!(store.integrity_warning(), None);
+    drop(store);
+
+    // What a power cut can leave says no more than a missing anchor, and is replaced.
+    for left in [Vec::new(), vec![0; bytes.len()]] {
+        fs::write(&path, &left).unwrap();
+        let mut store = world.open();
+        assert!(matches!(store.rollback(), AnchorStatus::NotChecked(_)));
+        store.insert(&mut vault, mem("y", 3.0)).unwrap();
+        drop(store);
+        assert!(matches!(
+            world.open().rollback(),
+            AnchorStatus::Matches { .. }
+        ));
+    }
+
+    // A store that is gone is not made again behind a damaged anchor.
+    fs::write(&path, half).unwrap();
+    fs::remove_dir_all(world.dir(TENANT)).unwrap();
+    let mut store = world.open();
+    assert!(matches!(store.rollback(), AnchorStatus::Damaged(_)));
+    assert!(store.insert(&mut vault, mem("x", 1.0)).is_err());
+    assert!(!world.dir(TENANT).join("shard.ledger").exists());
+}
+
+#[test]
+fn a_chunk_file_that_is_gone_is_tampering_not_a_disk_error() {
+    let world = World::new();
+    let mut vault = world.vault();
+    let mut store = world.open();
+    populate(&mut store, &mut vault);
+    drop(store);
+    let sealed = world.dir(TENANT).join("sealed");
+    let chunk = fs::read_dir(&sealed)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            name.split('-').count() == 3
+        })
+        .unwrap();
+    fs::remove_file(chunk).unwrap();
+    let opened = SignedShard::open(&world.data(), TENANT, DIM, world.keys(), &mut world.vault());
+    let Err(error) = opened else {
+        panic!("a store with a chunk missing was opened");
+    };
+    assert!(matches!(error, Error::StoreTampered(_)), "{error:?}");
 }

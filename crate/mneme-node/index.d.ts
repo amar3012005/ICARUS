@@ -252,7 +252,7 @@ export interface AuditCheck {
 }
 /** What the rollback anchor says. */
 export interface RollbackCheck {
-  /** `matches`, `rolled_back` or `not_checked`. */
+  /** `matches`, `rolled_back`, `damaged` or `not_checked`. */
   status: string
   /** The last write the anchor saw, when the store matches it. */
   write?: number
@@ -362,6 +362,11 @@ export declare class MnemeStore {
    * example after restoring a backup on purpose. The audit log records the decision.
    */
   anchorAccept(): void
+  /**
+   * Why what this store returns is not to be taken as it is, or null. Reading every record
+   * again is `verify_all`.
+   */
+  integrityWarning(): string | null
   /**
    * Check every slot of the store against the signature ledger, the audit log and the
    * rollback anchor. A missing anchor does not make `ok` false: look at `rollback`.
