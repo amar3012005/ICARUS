@@ -356,7 +356,7 @@ Discrepancy, not resolved: the earlier separate measurement of the clustered gra
 | Encrypted edge chunk (`sealed/3-…`) | same | 1,500 | 54 opened, all with the original content, 0 with changed bytes; no panic, no hang |
 | Encrypted sealed index (`sealed/index`) | same | 1,500 | 45 opened, all with the original content, 0 with changed bytes; no panic, no hang |
 
-The encrypted files are mutated on disk and read back through the segment's own reader (every slot, its vector, its edges and a recall); the parser is therefore exercised through the real read path, not on a copy of its bytes. No crash was found, so nothing needed a fix in this step. Harness coverage is the manifest, policy and snapshot readers; other harness readers are not fuzzed.
+The encrypted files are mutated on disk and read back through the segment's own reader (every slot, its vector, its edges and a recall); the parser is therefore exercised through the real read path, not on a copy of its bytes. No crash was found, so nothing needed a fix in this step. At that commit, harness coverage was the manifest, policy and snapshot readers. Later commits (`1b9ce1b`, `35b56ae`) add the task, contract, checkpoint, receipt, event, sealed result, authority and lock readers and the text region reader; the text region fuzzer found a corrupt raw length accepted as shorter text, now refused. Still not fuzzed: the compaction journal and the Codex app-server line parser.
 
 ### Test totals (this commit's tree, macOS, release)
 
