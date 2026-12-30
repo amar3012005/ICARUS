@@ -18,6 +18,8 @@ pub const CTX_TRANSITION: &[u8] = b"icarus.transition.v1";
 pub const CTX_RECORD: &[u8] = b"icarus.record.v1";
 pub const CTX_CHECKPOINT: &[u8] = b"icarus.checkpoint.v1";
 pub const CTX_AUDIT: &[u8] = b"icarus.audit.v1";
+/// Signs the erasure record of a tenant, made by the tenant's last signing key.
+pub const CTX_ERASURE: &[u8] = b"icarus.erasure.v1";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct VaultFile {
@@ -98,6 +100,22 @@ pub struct PublicKey {
 pub struct Tenant {
     pub signing_keys: Vec<PublicKey>,
     pub transitions: Vec<Transition>,
+    /// Set by erasure. The tenant's data key and signing secrets are gone from `secrets`;
+    /// the public keys stay, so the erasure record and old records can still be verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erasure: Option<Erasure>,
+}
+
+/// The signed erasure record of a tenant: the message (no memory content), its signature and
+/// the key that made it. Stored in the root-signed bundle, so it survives a crash.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Erasure {
+    pub key_id: String,
+    pub alg: Algorithm,
+    /// Base64 of the signed message.
+    pub message: String,
+    /// Base64 of the signature over `message` under `CTX_ERASURE`.
+    pub signature: String,
 }
 
 /// A rotation, signed by the key being retired.

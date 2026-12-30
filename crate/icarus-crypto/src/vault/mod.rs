@@ -24,8 +24,8 @@ use zeroize::Zeroizing;
 
 pub use error::{Error, Result};
 use format::{fields, Legacy, Secrets, Transition};
-pub use format::{Bundle, PublicKey, Source, Tenant, VaultFile, FORMAT};
-use format::{CTX_AUDIT, CTX_BUNDLE, CTX_CHECKPOINT, CTX_RECORD, CTX_TRANSITION};
+pub use format::{Bundle, Erasure, PublicKey, Source, Tenant, VaultFile, FORMAT};
+use format::{CTX_AUDIT, CTX_BUNDLE, CTX_CHECKPOINT, CTX_ERASURE, CTX_RECORD, CTX_TRANSITION};
 pub use source::{
     keychain_supported, note_delete, note_get, note_set, Credentials, NewSource, ARGON_M_KIB,
     ARGON_P, ARGON_T, MIN_PASSPHRASE_CHARS,
@@ -240,8 +240,40 @@ impl Loaded {
             .is_some_and(|public| sig::verify(Algorithm::SlhDsa128s, &public, msg, &[], signature))
     }
 
+    /// Verify an erasure record of `tenant` against the tenant's own public keys. The key stays
+    /// in the bundle after erasure, so the record stays verifiable.
+    pub fn verify_erasure(&self, tenant: &str, msg: &[u8], signature: &[u8]) -> bool {
+        let Some(entry) = self.bundle.tenants.get(tenant) else {
+            return false;
+        };
+        let Some(record) = &entry.erasure else {
+            return false;
+        };
+        entry
+            .signing_keys
+            .iter()
+            .find(|k| k.key_id == record.key_id)
+            .is_some_and(|k| Self::check(k, msg, CTX_ERASURE, signature))
+    }
+
+    /// The erasure record of `tenant`, if it was erased.
+    pub fn erasure(&self, tenant: &str) -> Option<&Erasure> {
+        self.bundle.tenants.get(tenant)?.erasure.as_ref()
+    }
+
     fn check_transitions(&self) -> Result<()> {
         for (name, tenant) in &self.bundle.tenants {
+            if let Some(e) = &tenant.erasure {
+                let ok = match (unb64(&e.message), unb64(&e.signature)) {
+                    (Ok(msg), Ok(sig)) => self.verify_erasure(name, &msg, &sig),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(Error::Tampered(format!(
+                        "tenant {name}: the erasure record is not signed by the tenant's key"
+                    )));
+                }
+            }
             for t in &tenant.transitions {
                 let msg = transition_message(&self.bundle.vault_id, name, t);
                 let ok = tenant
@@ -270,6 +302,12 @@ pub fn verify_legacy_files(dir: &Path, checkpoint: bool, msg: &[u8], signature: 
         (LEGACY_RECORD_PUBLIC, Algorithm::MlDsa65)
     };
     fs::read(dir.join(name)).is_ok_and(|public| sig::verify(alg, &public, msg, &[], signature))
+}
+
+fn erased(tenant: &str) -> Error {
+    Error::Erased(format!(
+        "tenant {tenant} was erased: its keys are destroyed and it cannot be made again"
+    ))
 }
 
 fn transition_message(vault_id: &str, tenant: &str, t: &Transition) -> Vec<u8> {
@@ -452,6 +490,7 @@ fn add_tenant(
         Tenant {
             signing_keys: vec![key],
             transitions: Vec::new(),
+            erasure: None,
         },
     );
     Ok(())
@@ -649,6 +688,12 @@ impl Vault {
         &self.cache
     }
 
+    /// The erasure record of `tenant` as the file now holds it, if the tenant was erased.
+    pub fn erasure_of(&mut self, tenant: &str) -> Result<Option<Erasure>> {
+        self.refresh()?;
+        Ok(self.cache.erasure(tenant).cloned())
+    }
+
     /// Re-read the file; verify it again only when its bytes changed.
     fn refresh(&mut self) -> Result<()> {
         let raw = read_raw(&self.dir)?;
@@ -681,9 +726,14 @@ impl Vault {
         self.refresh()
     }
 
-    /// Make sure `tenant` has keys (ML-DSA-65 unless it already has others).
+    /// Make sure `tenant` has keys (ML-DSA-65 unless it already has others). An erased tenant
+    /// is refused: its old keys are gone, and a new one under the same name would be a silent
+    /// second life for the data.
     pub fn ensure_tenant(&mut self, tenant: &str) -> Result<()> {
         self.refresh()?;
+        if self.cache.bundle.tenants.get(tenant).is_some_and(|t| t.erasure.is_some()) {
+            return Err(erased(tenant));
+        }
         if self.cache.bundle.tenants.contains_key(tenant) {
             return Ok(());
         }
@@ -869,10 +919,59 @@ impl Vault {
     /// store must never make a key that could not be the one it was encrypted with.
     pub fn existing_data_key(&mut self, tenant: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         self.refresh()?;
+        if self.cache.bundle.tenants.get(tenant).is_some_and(|t| t.erasure.is_some()) {
+            return Err(erased(tenant));
+        }
         if !self.cache.bundle.tenants.contains_key(tenant) {
             return Ok(None);
         }
         self.unwrap_data_key(tenant).map(Some)
+    }
+
+    /// Erase `tenant` (crypto-shredding). `message` is the erasure record to sign: it must not
+    /// hold memory content. The record is signed by the tenant's active signing key, then in one
+    /// committed write that key's secret and the tenant's data key are dropped, every key of the
+    /// tenant is marked inactive, and the signed record is stored in the bundle. Public keys stay.
+    ///
+    /// Erasing an erased tenant returns the record it already has (so a crash can be finished by
+    /// running the erasure again). Copies of `vault.json` made earlier still wrap the keys: see
+    /// SECURITY.md.
+    pub fn erase_tenant(&mut self, tenant: &str, message: &[u8]) -> Result<Erasure> {
+        self.refresh()?;
+        if let Some(done) = self.cache.bundle.tenants.get(tenant).and_then(|t| t.erasure.clone()) {
+            return Ok(done);
+        }
+        if !self.cache.bundle.tenants.contains_key(tenant) {
+            return Err(Error::Invalid(format!("tenant {tenant} has no keys to erase")));
+        }
+        let mut made = None;
+        self.change(|kek, loaded, _, bundle, secrets| {
+            let entry = bundle.tenants.get_mut(tenant).ok_or(Error::NotInitialised)?;
+            let key = entry
+                .signing_keys
+                .iter()
+                .rev()
+                .find(|k| k.active)
+                .cloned()
+                .ok_or_else(|| Error::Tampered(format!("tenant {tenant}: no active key")))?;
+            let secret = signing_secret(kek, loaded, tenant, &key)?;
+            let signature = sig::sign(key.alg, &secret, message, CTX_ERASURE)?;
+            let record = Erasure {
+                key_id: key.key_id.clone(),
+                alg: key.alg,
+                message: b64(message),
+                signature: b64(&signature),
+            };
+            for k in &mut entry.signing_keys {
+                k.active = false;
+                secrets.keys.remove(&k.key_id);
+            }
+            secrets.data_keys.remove(tenant);
+            entry.erasure = Some(record.clone());
+            made = Some(record);
+            Ok(())
+        })?;
+        made.ok_or_else(|| Error::Tampered(format!("tenant {tenant}: erasure was not recorded")))
     }
 
     fn unwrap_data_key(&self, tenant: &str) -> Result<Zeroizing<Vec<u8>>> {

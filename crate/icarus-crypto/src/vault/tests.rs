@@ -420,3 +420,112 @@ fn the_os_key_store_is_refused_where_it_does_not_exist() {
     assert!(matches!(result, Err(Error::Unsupported(_))));
     assert!(!exists(&t.keys()));
 }
+
+/// Erasure: the tenant's data key and signing secrets are gone from the file, its public keys
+/// stay, the signed erasure record still verifies, and nothing can make the tenant again.
+#[test]
+fn erasure_destroys_the_tenant_secrets_and_keeps_public_keys() {
+    let t = Temp::new();
+    t.init();
+    let mut vault = t.open().unwrap();
+    let a = vault.sign_record("alpha", b"one").unwrap();
+    let alpha_data = vault.data_key("alpha").unwrap();
+    let b = vault.sign_record("beta", b"one").unwrap();
+    let beta_data = vault.data_key("beta").unwrap();
+
+    let msg = b"erasure of alpha, no memory content";
+    let erasure = vault.erase_tenant("alpha", msg).unwrap();
+    let signature = STANDARD.decode(&erasure.signature).unwrap();
+
+    let file: VaultFile =
+        serde_json::from_slice(&fs::read(t.keys().join("vault.json")).unwrap()).unwrap();
+    assert!(!file.secrets.data_keys.contains_key("alpha"));
+    assert!(!file.secrets.keys.contains_key(&a.key_id));
+    assert!(file.secrets.data_keys.contains_key("beta"));
+    assert!(file.secrets.keys.contains_key(&b.key_id));
+
+    // Read without any secret: the public keys verify the erasure and the old record.
+    let public = Loaded::read(&t.keys(), None).unwrap();
+    assert!(public.verify_erasure("alpha", msg, &signature));
+    assert!(!public.verify_erasure("alpha", b"another message", &signature));
+    assert!(!public.verify_erasure("beta", msg, &signature));
+    assert!(public.verify_record("alpha", &a.key_id, b"one", &a.signature));
+
+    // The erased tenant is refused everywhere a key would be made or used.
+    assert!(matches!(vault.data_key("alpha"), Err(Error::Erased(_))));
+    assert!(matches!(vault.existing_data_key("alpha"), Err(Error::Erased(_))));
+    assert!(matches!(vault.sign_record("alpha", b"x"), Err(Error::Erased(_))));
+    assert!(matches!(vault.signing_key("alpha"), Err(Error::Erased(_))));
+
+    // The other tenant is untouched.
+    let again = vault.sign_record("beta", b"two").unwrap();
+    assert!(public.verify_record("beta", &again.key_id, b"two", &again.signature));
+    assert_eq!(vault.data_key("beta").unwrap()[..], beta_data[..]);
+
+    // Reopened: still erased, and the key of alpha was never the one of beta.
+    let mut reopened = t.open().unwrap();
+    assert!(matches!(
+        reopened.existing_data_key("alpha"),
+        Err(Error::Erased(_))
+    ));
+    assert_eq!(reopened.erasure_of("alpha").unwrap().unwrap().message, erasure.message);
+    assert_ne!(alpha_data[..], beta_data[..]);
+}
+
+/// Erasing again returns the record already written: a crash can be finished by running the
+/// erasure again, and nothing is signed twice.
+#[test]
+fn erasing_twice_returns_the_same_record() {
+    let t = Temp::new();
+    t.init();
+    let mut vault = t.open().unwrap();
+    vault.sign_record("alpha", b"one").unwrap();
+    let first = vault.erase_tenant("alpha", b"first").unwrap();
+    let second = vault.erase_tenant("alpha", b"second").unwrap();
+    assert_eq!(first.signature, second.signature);
+    assert_eq!(first.message, second.message);
+}
+
+/// A tenant that was never made cannot be erased, and an erased record that was altered in the
+/// file is refused on reading: the root signature over the bundle covers it.
+#[test]
+fn an_altered_erasure_record_is_refused_and_unknown_tenants_cannot_be_erased() {
+    let t = Temp::new();
+    t.init();
+    let mut vault = t.open().unwrap();
+    assert!(matches!(
+        vault.erase_tenant("nobody", b"m"),
+        Err(Error::Invalid(_))
+    ));
+    vault.sign_record("alpha", b"one").unwrap();
+    vault.erase_tenant("alpha", b"real").unwrap();
+    edit_file(&t.keys(), |file| {
+        let mut bundle: Bundle = serde_json::from_str(&file.bundle).unwrap();
+        let record = bundle.tenants.get_mut("alpha").unwrap().erasure.as_mut().unwrap();
+        record.message = STANDARD.encode(b"forged");
+        file.bundle = serde_json::to_string(&bundle).unwrap();
+    });
+    assert!(matches!(Loaded::read(&t.keys(), None), Err(Error::Tampered(_))));
+}
+
+/// The limit, written down as behaviour: a copy of `vault.json` made before the erasure still
+/// wraps the tenant's data key, so a holder of that copy and of the passphrase or key file can
+/// still open what was encrypted under it. Erasure cannot reach copies that already exist.
+#[test]
+fn a_copy_of_the_vault_made_before_erasure_still_opens_the_old_key() {
+    let t = Temp::new();
+    t.init();
+    let mut vault = t.open().unwrap();
+    vault.sign_record("alpha", b"one").unwrap();
+    let key = vault.data_key("alpha").unwrap();
+    let copy_dir = t.0.join("old/keys");
+    create_private_dir(&copy_dir).unwrap();
+    fs::copy(t.keys().join("vault.json"), copy_dir.join("vault.json")).unwrap();
+
+    vault.erase_tenant("alpha", b"erased").unwrap();
+    assert!(matches!(vault.existing_data_key("alpha"), Err(Error::Erased(_))));
+
+    let mut old = Vault::open(&copy_dir, &Credentials::default(), &t.apart(), None).unwrap();
+    let still = old.existing_data_key("alpha").unwrap().unwrap();
+    assert_eq!(still[..], key[..]);
+}

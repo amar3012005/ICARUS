@@ -16,6 +16,8 @@ pub enum Error {
     /// A value that is not accepted (weak parameters, unsafe key file, ...).
     Invalid(String),
     Unsupported(String),
+    /// The tenant was erased: its keys are destroyed and it cannot be made again.
+    Erased(String),
     Io(std::io::Error),
 }
 
@@ -31,6 +33,7 @@ impl Error {
             Self::Tampered(_) => "ICARUS_VAULT_TAMPERED",
             Self::Invalid(_) => "ICARUS_VAULT_INVALID",
             Self::Unsupported(_) => "ICARUS_VAULT_UNSUPPORTED",
+            Self::Erased(_) => "ICARUS_VAULT_ERASED",
             Self::Io(_) => "ICARUS_VAULT_IO",
         }
     }
@@ -45,9 +48,11 @@ impl fmt::Display for Error {
             Self::WrongSecret => f.write_str(
                 "this passphrase or key does not open the key vault; nothing was changed",
             ),
-            Self::Locked(m) | Self::Tampered(m) | Self::Invalid(m) | Self::Unsupported(m) => {
-                f.write_str(m)
-            }
+            Self::Locked(m)
+            | Self::Tampered(m)
+            | Self::Invalid(m)
+            | Self::Unsupported(m)
+            | Self::Erased(m) => f.write_str(m),
             Self::Io(e) => e.fmt(f),
         }
     }
