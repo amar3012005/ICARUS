@@ -330,6 +330,9 @@ function verifyLegacyChain(cfg, org) {
 // first `.git` it crosses) — an unrelated ancestor directory's `.icarus` folder outside this
 // repo must never silently apply. Returns null (global dataRoot stays in effect) if none found.
 function findRepoIcarusDataRoot(startDir) {
+  // An explicit home (ICARUS_HOME or MNEME_HOME) is the user's choice of where the memory lives:
+  // a `.icarus` folder above the current folder must not override it (F11 finding).
+  if (process.env.ICARUS_HOME || process.env.MNEME_HOME) return null;
   let dir = path.resolve(startDir || process.cwd());
   const fsRoot = path.parse(dir).root;
   for (let i = 0; i < 40 && dir !== fsRoot; i++) {
@@ -800,7 +803,21 @@ Output ONLY the frontmatter + body, nothing else — no preamble, no explanation
 async function extractSkill(transcript, cfg) {
   const key = cfg.llm?.apiKey || process.env.OPENROUTER_API_KEY || process.env.ANTHROPIC_API_KEY;
   if (!key) return null;
-  return chatComplete(SKILL_PROMPT, transcript, cfg, 800);
+  const md = await chatComplete(SKILL_PROMPT, transcript, cfg, 800);
+  return isSkillDocument(md) ? md : null;
+}
+
+/** Whether a model answer is a skill file in the shape SKILL_PROMPT asks for: frontmatter with
+ * a kebab-case name and a description, then a body. A refusal or a chat reply is none of
+ * these, so it is never saved as a skill, whichever provider answered (F11 finding). */
+function isSkillDocument(md) {
+  if (typeof md !== 'string') return false;
+  const m = md.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+  if (!m) return false;
+  const front = m[1];
+  const name = front.match(/^name:\s*([a-z0-9]+(?:-[a-z0-9]+)*)\s*$/m);
+  const description = front.match(/^description:\s*\S.*$/m);
+  return !!(name && description && m[2].trim().length > 0);
 }
 
 // Real Claude Code transcript.jsonl shape (verified against actual local session files, not
@@ -2594,7 +2611,7 @@ module.exports = {
   INGESTABLE_EXTS, HIVEMIND_INGESTABLE_EXTS, HIVEMIND_UPLOAD_EXTS, IMAGE_EXTS, scanIngestable, noIngestableFilesReason,
   pickFolderNative,
   ingestDir, recallQuery, recallQueryOn, statusReport,
-  embeddingsConfigured, openStore, restoreStore, llmConfigured, summarize, extractSkill, skillSave, skillList,
+  embeddingsConfigured, openStore, restoreStore, llmConfigured, summarize, extractSkill, isSkillDocument, skillSave, skillList,
   OPENROUTER_KEYCHAIN_SERVICE, DEFAULT_OPENROUTER_SYNTHESIS_MODEL, openRouterApiKey, setOpenRouterApiKey, resolveSynthesisModel, fetchOpenRouterModels, fetchOpenRouterModel,
   selectOpenRouterModels, reasoningForModel, buildGroundedChatRequest, consumeOpenRouterSse, classifyChatFailure, chatWithOpenRouter, createPersonaSkill, selectPersonaSkill, clearPersonaSkill, activePersonaSkill,
   parseClaudeTranscript, SKILLS_DIR, LAYER_MEMORY, LAYER_EVIDENCE, LAYER_COGNITIVE, LAYER_SKILL,

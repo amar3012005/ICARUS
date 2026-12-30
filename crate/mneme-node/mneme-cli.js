@@ -1844,7 +1844,9 @@ async function main() {
       }
       case 'harness': await cmdHarness(flags, cfg); break;
       case 'migrate':
-        if (flags._[0] === 'store') await cmdMigrateStore(flags, cfg);
+        // Asking for help must never run a migration (F11 finding: `migrate --help` migrated).
+        if ('help' in flags || 'h' in flags || flags._[0] === 'help') console.log(MIGRATE_USAGE);
+        else if (flags._[0] === 'store') await cmdMigrateStore(flags, cfg);
         else if (flags._[0] === 'restore') cmdMigrateRestore(flags, cfg);
         else if (flags._[0] === undefined && !flags.org) cmdMigrate(flags);
         else throw new Error(`${MIGRATE_USAGE}\n       icarus migrate [--dry-run] [--agent <name>] [--repo <dir>]   (harness files)`);

@@ -62,7 +62,9 @@ swapped. The sealed index lists a SHA-384 hash of every chunk.
 nothing. Such a store is not opened for use until a person runs `icarus migrate store --org <name>`
 (`--dry-run` shows the plan and writes nothing). The migration first writes an encrypted backup of
 the store as it was into its `backup/` folder, then signs and encrypts, and removes the readable
-files:
+signature files. The 0.1.x `audit.jsonl` (the event hash chain kept beside the data; it holds
+no memory content) is not removed by the migration and stays readable: delete it yourself
+once the migrated store has been checked with `icarus verify`. The signing rules are these:
 
 - **Only a record whose old signature verifies is signed** with the new, full signature.
 - A record with no old signature, a bad one, or one over an earlier text of that slot is **listed,

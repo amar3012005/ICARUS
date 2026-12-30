@@ -182,6 +182,8 @@ async function worker() {
     const message = String(e?.message || e);
     const code = /\bICARUS_[A-Z_]+/.exec(message)?.[0];
     if (/locked by another process|still locked/i.test(message)) answer = { error: 'store_in_use', status: 503 };
+    // A slot the store does not have is the caller's question, not a fault of the server (F11).
+    else if (/no such slot/i.test(message)) answer = { error: 'slot_not_found', status: 404 };
     // A store that cannot be opened because it was altered is a result, not a server fault.
     else if (code && request?.op === 'audit_verify') answer = { value: { ok: false, storeError: redact(message).slice(0, 500) } };
     else if (code) answer = { error: code, status: 409 };

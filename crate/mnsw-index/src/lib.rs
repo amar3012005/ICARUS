@@ -5,9 +5,14 @@
 //! append-only `.mseg` write path stays physically separate (SPEC §6.1/§6.2): callers add
 //! to this index from a *background* indexer, never inline on insert.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha384};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
+
+/// Magic, dimension, payload length and SHA-384 of the payload: the frame of a saved index.
+const FRAME_MAGIC: &[u8; 8] = b"MNSWIDX1";
+const FRAME_HEADER_LEN: usize = 8 + 4 + 8 + 48;
 
 /// Errors from the HNSW overlay. usearch errors are stringified (it returns its own type).
 #[derive(Debug)]
@@ -202,34 +207,69 @@ impl MnswIndex {
         self.index.contains(slot_id as u64)
     }
 
-    /// Persist the index to `path` (the `.mnsw` file).
+    /// Persist the index to `path` (the `.mnsw` file), replacing it whole.
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.index
-            .save(
-                path.to_str()
-                    .ok_or_else(|| MnswError::Usearch("non-utf8 path".into()))?,
-            )
-            .map_err(|e| MnswError::Usearch(e.to_string()))
+        let mut bytes = vec![0u8; self.serialized_len()];
+        self.save_to_buffer(&mut bytes)?;
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+        std::fs::write(&tmp, &bytes).map_err(|e| MnswError::Usearch(e.to_string()))?;
+        std::fs::rename(&tmp, path).map_err(|e| MnswError::Usearch(e.to_string()))
     }
 
     /// How many bytes [`MnswIndex::save_to_buffer`] writes.
     pub fn serialized_len(&self) -> usize {
-        self.index.serialized_length()
+        FRAME_HEADER_LEN + self.index.serialized_length()
     }
 
-    /// Persist the index into `out`, which must be [`MnswIndex::serialized_len`] long. For an
-    /// encrypted store: nothing of the index is written to a file as it is.
+    /// Persist the index into `out`, which must be [`MnswIndex::serialized_len`] long. The
+    /// usearch payload follows a header that names the dimension and the payload's length and
+    /// SHA-384 digest; [`MnswIndex::load_from_buffer`] checks all three before usearch sees a
+    /// byte of it.
     pub fn save_to_buffer(&self, out: &mut [u8]) -> Result<()> {
+        if out.len() != self.serialized_len() {
+            return Err(MnswError::Usearch(format!(
+                "buffer of {} bytes for an index of {}",
+                out.len(),
+                self.serialized_len()
+            )));
+        }
+        let (header, payload) = out.split_at_mut(FRAME_HEADER_LEN);
         self.index
-            .save_to_buffer(out)
-            .map_err(|e| MnswError::Usearch(e.to_string()))
+            .save_to_buffer(payload)
+            .map_err(|e| MnswError::Usearch(e.to_string()))?;
+        header[..8].copy_from_slice(FRAME_MAGIC);
+        header[8..12].copy_from_slice(&(self.dim as u32).to_le_bytes());
+        header[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        header[20..FRAME_HEADER_LEN].copy_from_slice(&Sha384::digest(&*payload));
+        Ok(())
     }
 
     /// Load an index of dimension `dim` from bytes written by [`MnswIndex::save_to_buffer`].
+    /// A buffer that is cut, altered, of another dimension or not an index at all is refused
+    /// before the usearch loader, which is not hardened against damaged input, is called.
     pub fn load_from_buffer(bytes: &[u8], dim: usize) -> Result<MnswIndex> {
+        let damaged = |why: &str| MnswError::Usearch(format!("the saved index is damaged: {why}"));
+        if bytes.len() < FRAME_HEADER_LEN || &bytes[..8] != FRAME_MAGIC {
+            return Err(damaged("not a saved index"));
+        }
+        let file_dim = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
+        if file_dim != dim {
+            return Err(MnswError::DimMismatch {
+                index: file_dim,
+                got: dim,
+            });
+        }
+        let payload = &bytes[FRAME_HEADER_LEN..];
+        let length = u64::from_le_bytes(bytes[12..20].try_into().expect("8 bytes"));
+        if length != payload.len() as u64 {
+            return Err(damaged("the length does not match"));
+        }
+        if Sha384::digest(payload)[..] != bytes[20..FRAME_HEADER_LEN] {
+            return Err(damaged("the digest does not match"));
+        }
         let index = Index::new(&opts(dim)).map_err(|e| MnswError::Usearch(e.to_string()))?;
         index
-            .load_from_buffer(bytes)
+            .load_from_buffer(payload)
             .map_err(|e| MnswError::Usearch(e.to_string()))?;
         if std::env::var("MNEME_HNSW_EFS").is_err() {
             index.change_expansion_search(scaled_efs(index.size()));
@@ -239,18 +279,7 @@ impl MnswIndex {
 
     /// Load an index of dimension `dim` from a `.mnsw` file written by [`MnswIndex::save`].
     pub fn load(path: &Path, dim: usize) -> Result<MnswIndex> {
-        let index = Index::new(&opts(dim)).map_err(|e| MnswError::Usearch(e.to_string()))?;
-        index
-            .load(
-                path.to_str()
-                    .ok_or_else(|| MnswError::Usearch("non-utf8 path".into()))?,
-            )
-            .map_err(|e| MnswError::Usearch(e.to_string()))?;
-        // Same T1-5 size-scaled EFS as MnswIndex::new — capacity isn't known until after load(),
-        // so it's applied here via the runtime setter instead of at construction.
-        if std::env::var("MNEME_HNSW_EFS").is_err() {
-            index.change_expansion_search(scaled_efs(index.size()));
-        }
-        Ok(MnswIndex { index, dim })
+        let bytes = std::fs::read(path).map_err(|e| MnswError::Usearch(e.to_string()))?;
+        Self::load_from_buffer(&bytes, dim)
     }
 }

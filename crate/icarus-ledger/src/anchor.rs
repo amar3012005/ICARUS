@@ -221,9 +221,11 @@ impl Slot {
         let mut found: Option<Anchor> = None;
         let mut broken = None;
         let mut take = |bytes: &[u8]| {
-            // An empty or zeroed file is what a power cut can leave of an anchor that was not
-            // yet on disk. It says no more than a missing one, and the next write replaces it.
+            // An empty or zeroed file is not "no anchor": a missing anchor is never made by
+            // reading, and an emptied one would switch the rollback check off. It is damaged,
+            // which writes refuse until `anchor accept` replaces it (F11 finding).
             if bytes.iter().all(|b| *b == 0 || b.is_ascii_whitespace()) {
+                broken = Some(Error::Invalid("the rollback anchor is empty".into()));
                 return;
             }
             match Anchor::parse(bytes) {

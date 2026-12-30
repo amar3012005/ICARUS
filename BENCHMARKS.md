@@ -73,3 +73,149 @@ it further: query latency regressed 34%-100% at those scales (concurrent inserti
 graph's shape in a way that degrades search-time navigability — recall stayed correct, latency
 didn't). Reverted to opt-in-only (`MNEME_BUILD_PARALLEL=1`). Documented here because "we measured a
 regression and reverted it" is the kind of thing benchmark claims should survive, not hide.
+
+## F11: what signing and encryption cost, and how the parsers behave
+
+Reproduce the timings with `bash bench/run_f11.sh` (prints the machine first, then one JSON line,
+and writes it to `bench/f11-result.json`). The fuzzers run as ordinary tests:
+`cargo test --release -p icarus-ledger --lib fuzz_`, `-p mseg --test fuzz_shard_files`,
+`-p mpq --test fuzz_format`, `-p mnsw-index --test fuzz_format`. `ICARUS_FUZZ_ITERATIONS=n`
+multiplies the counts. Every run is seeded, so a repeat tries the same inputs.
+
+### Machine and baseline
+
+- Machine: AMD EPYC 9355P (8 vCPU visible, one thread per core), 31 GB RAM, Linux 7.0.0-48-generic
+  x86_64, overlay file system (`fdatasync` latency varies between runs, see below), rustc 1.101.0,
+  Node v22.23.5.
+- Code: the F11 working tree, on top of `ca3afa6` (the parent of the commit that adds this section), release
+  profile (LTO thin, one codegen unit), run with `cargo run --release -p icarus-ledger --example f11_bench`.
+- Baseline ("plain"): the plain engine path, `mseg::Shard`, which has no signature ledger, no audit
+  log and no encryption. It runs in the same process, on the same machine and the same vectors, in the
+  same run. It is not commit `32a2137`.
+- Measured: `icarus_ledger::SignedShard` (the path every ICARUS 0.2 write takes): each insert is signed
+  (ML-DSA-65), logged with an fsync, audited and written encrypted. The napi layer is not included.
+- Vectors: seeded and clustered, 64 centres on the unit sphere with noise, normalised. They are NOT
+  real embeddings: the bge-m3 corpus (`bench/data/corpus_f32.bin`) is not on this machine and no
+  embedding key is set, so the real-corpus numbers were not measured. Compare ratios inside one run;
+  do not read the recall milliseconds as a claim about real memory data.
+- Load: the other coder's builds shared this machine during run A (load average about 10). Runs B and
+  C were quieter (load 7.5 to 3 and 3 to 5). Both the load and the disk's fsync latency are in each run's
+  record below.
+
+### Timings: 10,000 records, 1024 dimensions, top-10, 200 queries, 3 rounds
+
+| Target (from SPEC.md) | Run A (loaded) | Run B (quiet) | Run C (quiet) | Verdict |
+|---|---|---|---|---|
+| insert p95 with signing and encryption <= 15 ms | 62.46 ms | 14.33 ms | 12.96 ms | MET in B and C; MISSED in A |
+| recall p50 <= 1.20 x unencrypted | 0.998 | 1.028 | 0.920 | MET in all three |
+| open <= 2 s, excluding passphrase derivation | 710 ms | 238 ms | 223 ms | MET in all three |
+
+Raw figures (ms):
+
+| Run | Path | insert p50 | insert p95 | insert max | recall p50 | recall p95 | open p50 |
+|---|---|---|---|---|---|---|---|
+| A | plain | 0.003 | 0.010 | 84.7 | 7.06 | 66.1 | 0.2 |
+| A | signed + encrypted | 12.72 | 62.46 | 1055 | 7.05 | 21.75 | 710.5 |
+| B | plain | 0.003 | 0.012 | 13.2 | 5.67 | 9.47 | 0.2 |
+| B | signed + encrypted | 5.67 | 14.33 | 405 | 5.82 | 7.76 | 238.3 |
+| C | plain | 0.003 | 0.012 | 60.1 | 5.75 | 7.78 | 0.2 |
+| C | signed + encrypted | 5.17 | 12.96 | 674 | 5.29 | 6.24 | 223.0 |
+
+- Passphrase derivation (Argon2id, `Vault::open` with a passphrase), timed on its own: 253 ms in run A,
+  151 ms in B and 131 ms in C. It is not in the open figures.
+- Every signed store passed `verify_all` after the timed inserts.
+- The plain insert does not fsync, so its insert times are not a cost comparison; they show the cost
+  of the durability commit point. The recall p50 ratio is the comparison that matters.
+
+What one signed write is made of, measured in each run on its own (p50): ML-DSA-65 sign 0.76 to 0.85 ms,
+verify 0.13 to 0.14 ms, one `fdatasync` of a write-log-sized append 8.9 ms in the loaded diagnostic,
+4.2 ms in run B, 1.1 ms in run C (p95 3.3 to 9.7 ms). The insert is bound by that one fsync: it is the
+commit point, and it stays.
+
+Where the insert tail comes from (3,000-record diagnostic, loaded): inserts over 30 ms recur every 64
+commits, which is the checkpoint (segment flush and write-log reset), at 30 to 375 ms, and grow with the
+store. The other slow inserts are fsync outliers. Reducing the checkpoint cost needs an incremental
+flush of the sealed segment (only the chunks that changed). That is an engine change and was not made
+in F11. Run A's miss is therefore the disk and the checkpoint, not the signature: the signature costs
+under 1 ms.
+
+### Fuzzing: seeded mutation, release build
+
+A mutation is one to four edits: a bit flip, a byte change, an extreme value (0, 1, 0x7f, 0xff, 0xffff,
+0x7fffffff, 0x80000000, 0xffffffff, u64::MAX) written over a length-sized field, a cut, an extension, a
+removal or a repeated range. A failure is a panic, a hang (over 2 s for one input) or a process crash;
+the failing input is saved to the temp folder. "Accepted" is an input the parser took without an error.
+It is not a safety result: tampering that an open accepts is reported by `verify`, and the byte-flip
+tests of F3 and F4 cover that.
+
+| Parser (on-disk or network input) | Where | Iterations | Accepted | Result |
+|---|---|---|---|---|
+| Ledger frames and records (`shard.ledger`) | `icarus-ledger/src/fuzz.rs` | 60,000 | 59,938 | no panic, no hang |
+| Audit log frames and entries (`audit.log`) | same | 60,000 | 59,921 | no panic, no hang |
+| Write-log header, sealed (`shard.wal`) | same | 60,000 | 6,104 | no panic, no hang |
+| Write-log header, plain | same | 60,000 | 0 | no panic, no hang |
+| Audit checkpoints file (`audit.checkpoints`) | same | 60,000 | 1,910 | no panic, no hang |
+| Checkpoint message | same | 60,000 | 8,538 | no panic, no hang |
+| Anchor JSON | same | 60,000 | 4,901 | no panic, no hang |
+| Record message (ledger entry body) | same | 60,000 | 9,182 | no panic, no hang |
+| Encrypted store, all 12 files one at a time (`shard.ledger`, `shard.wal`, `audit.log`, `audit.checkpoints`, four `sealed/` chunks and index, `vault.json`, the anchor, `vault.lock`) | same, opened and read after each mutation | 120 per file, 1,440 in all | 4 to 120 per file | no panic, no hang |
+| Plain shard `shard.amr` (header and slots) | `mseg/tests/fuzz_shard_files.rs` | 3,000 | 2,937 | no panic, no hang |
+| Plain shard `shard.vec` (vectors) | same | 3,000 | 2,960 | no panic, no hang (after the fix below) |
+| Plain shard `shard.txt` (variable text region) | same | 3,000 | 3,000 | no panic, no hang |
+| Plain shard `shard.edg` (edges) | same | 3,000 | 3,000 | no panic, no hang |
+| `.mpq` codebook (header and centroids) | `mpq/tests/fuzz_format.rs` | 150,000 | 51,782 | no panic, no hang |
+| `.mnsw` saved index, raw mutations (framed) | `mnsw-index/tests/fuzz_format.rs` | 40,000 | 1,577 | no panic, no hang (after the fix below) |
+| `.mnsw` usearch payload behind a correct digest | same, ignored by default | planned 20,000 | - | SIGSEGV in search (residual, below) |
+| Vault file `vault.json` | store-level, above | 120 | 7 | no panic, no hang |
+
+Not fuzzed in this pass: the encrypted backup (`restore_backup`), the server's request and token
+parsing (`server.js`, `server-tokens.js`), the `.edg` and `.vec` files of an encrypted store beyond
+the store-level pass, `mneme-probe` and the Harness files. These are named in the handoff as open.
+
+### Crashes and findings, and what was done
+
+1. `.mnsw` loader, raw mutation: usearch segfaulted (SIGSEGV) on a damaged saved index. Fixed: the
+   file now has a frame (magic `MNSWIDX1`, dimension, payload length, SHA-384 of the payload), checked
+   before usearch sees a byte. Regression test: `a_damaged_or_foreign_saved_index_is_refused_before_usearch_reads_it`.
+2. `.mnsw` crafted graph with a correct digest: usearch loads it and then segfaults in `search`
+   (reproduce: `cargo test --release -p mnsw-index --test fuzz_format -- --ignored`, with the saved input
+   from the fuzzer). NOT FIXED in usearch. Mitigated: a plain store no longer loads its saved graph (it is
+   rebuilt from the records; this costs open speed on legacy plain stores only), and a sealed store reads
+   its graph from AEAD-authenticated chunks. Residual: whoever holds the store key can craft a graph and
+   crash the process (denial of service; the key holder can already read everything). The test that
+   finds it is ignored by default.
+3. Plain shard `shard.vec`, damaged vector: a NaN score made a comparison that was not a total order, and
+   Rust's sort panicked in recall. Fixed: the ranking uses `total_cmp` and leaves out a score that is not
+   finite, so a NaN never ranks first. Regression test: `a_nan_score_neither_panics_the_ranking_nor_ranks_first`.
+4. Server, slot past the end: answered 500. Fixed: the worker maps "no such slot" to 404 `slot_not_found`.
+   No automated regression test for this mapping yet (the engine suite's server tests do not cover it).
+5. `recall_with_hops`: expanded from a deleted slot, whose `adjacency[0]` is the free-list link, and so
+   walked the free list. Fixed: a deleted slot is not expanded. Test: `a_deleted_slot_does_not_lead_the_hop_walk`
+   (a guard; the rerank already hid the deleted record, so this test does not show the old walk).
+6. Minor findings from QA, fixed with tests: the CLI took a `.icarus` folder above the working folder over
+   an explicit `ICARUS_HOME` (`findRepoIcarusDataRoot` now returns nothing when a home is set); `migrate --help`
+   ran a migration (it prints the usage now); a model refusal was saved as a skill (a skill must now have
+   frontmatter with a kebab-case name and a description, and a body); an empty or zeroed anchor file read as
+   "no anchor" (it is now a damaged anchor: writes refuse until `icarus anchor accept`). That last change
+   reverses an assertion in `icarus-ledger/tests/store.rs` that asserted the old behaviour, so the test now
+   asserts the new one. SECURITY.md now says the 0.1.x `audit.jsonl` is not removed by the migration.
+
+### Test totals
+
+- `cargo test --workspace --release`: 242 passed, 0 failed, 2 ignored (the crafted-graph fuzzer, and the
+  replay helper that reproduces it).
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo fmt --all -- --check`: clean.
+- `npm test` in `crate/mneme-node`: 181 of 181. `npm run test:engine`: 27 of 27.
+
+### Not proven
+
+- Real embeddings, the real corpus, and the recall quality of the signed path (the vectors are synthetic).
+- macOS, Windows and ARM64 timings: only Linux x64 was measured.
+- The insert p95 target is met only while the disk's fsync is fast: run A missed, in the period when the loaded diagnostic measured an fdatasync p50 of 8.9 ms.
+  A sound fix (incremental checkpoints, or batching the commit of many records) is an engine change,
+  not made here.
+- Power loss and the real behaviour of `fdatasync` on the user's disk.
+- Memory limits: no allocator instrumentation was used. Huge allocations are not measured; a
+  length field that asks for a huge buffer would show up as a hang or a crash, and none was seen.
+- Crafted `.mnsw` graphs (residual, above) and any parser not in the table.
+- `cargo-fuzz`: no nightly toolchain is in the build toolchain, so the fuzzers are seeded mutation tests.

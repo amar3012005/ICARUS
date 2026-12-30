@@ -800,11 +800,10 @@ impl Segment {
                 self.dim,
             )),
             Store::Sealed(_) => None,
-            Store::Files(_) => {
-                let path = self.dir.join(format!("{}.mnsw", self.name));
-                path.exists()
-                    .then(|| crate::index::AsyncIndexer::load(&path, self.dim))
-            }
+            // A plain store's saved graph is not loaded: nothing authenticates that file, and
+            // usearch trusts a graph it loads, so a crafted one can crash the next search (F11).
+            // The graph is rebuilt from the records instead.
+            Store::Files(_) => None,
         };
         match saved {
             Some(Ok(index)) => {

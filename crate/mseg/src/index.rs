@@ -77,12 +77,6 @@ impl AsyncIndexer {
         Self::from_index(MnswIndex::new(dim, capacity).map_err(map_err)?)
     }
 
-    /// Load a persisted index from a `.mnsw` file (skips the expensive rebuild) and start the
-    /// background add thread so incremental inserts continue to apply.
-    pub fn load(path: &std::path::Path, dim: usize) -> Result<AsyncIndexer> {
-        Self::from_index(MnswIndex::load(path, dim).map_err(map_err)?)
-    }
-
     /// True if the index holds `vector` (in direction) for `slot_id`. A quantized index gives
     /// back a close copy, hence the margin; a needless "no" only adds the vector again.
     pub fn holds(&self, slot_id: u32, vector: &[f32], scratch: &mut [f32]) -> bool {
