@@ -1326,9 +1326,22 @@ impl SignedShard {
         hits
     }
 
-    /// Build the search index. It is derived from the records and not signed.
+    /// Build the search index in the background. It is derived from the records and not signed.
+    /// Returns once the vectors are copied; [`SignedShard::hnsw_ready`] says when the graph is
+    /// complete. Until then recall is an exact scan, which gives the same answers.
     pub fn enable_hnsw(&mut self) -> mseg::Result<()> {
         self.shard.segment().enable_hnsw()
+    }
+
+    /// True once the graph enabled by [`SignedShard::enable_hnsw`] is complete.
+    pub fn hnsw_ready(&self) -> bool {
+        self.shard.segment_ref().hnsw_ready()
+    }
+
+    /// Wait until the graph has every add made so far (for tests and benchmarks: it waits for
+    /// the build to finish when one is running).
+    pub fn index_drain(&self) {
+        self.shard.segment_ref().index_drain();
     }
 
     /// Train the compressed codes. They are derived from the vectors and not signed.

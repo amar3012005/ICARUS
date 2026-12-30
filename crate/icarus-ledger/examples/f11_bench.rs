@@ -1,5 +1,5 @@
 //! F11 benchmark: what signing and encryption cost, against the plain engine path, on the same
-//! machine and in the same run.
+//! machine and in the same run, and how fast a store opens with its search graph enabled.
 //!
 //! Baseline ("plain"): `mseg::Shard`, the engine with no signature ledger, no audit log and no
 //! encryption (a store made by ICARUS 0.1.x), driven through its segment.
@@ -7,18 +7,29 @@
 //! write goes through: each insert is signed, logged with fsync, audited, and the files are
 //! encrypted at rest.
 //!
+//! Graph timings (F11): `enable_hnsw` returns once the vectors are copied; the graph is built in
+//! the background. The benchmark records how long the return takes ("open with the graph
+//! enabled" = store open + that return, the target of 2 s), and how long until the graph is
+//! complete ("graph ready"). Recall is measured on the complete graph.
+//!
+//! Load (F11): `F11_BUSY=n` starts n busy threads while the signed inserts run, so that the
+//! insert p95 is also measured on a loaded machine.
+//!
 //! Vectors are seeded and clustered (64 centres on the unit sphere, normalised), not real
 //! embeddings: no real bge-m3 corpus was reachable from the benchmark machine. The overhead
 //! ratios are comparable inside one run; absolute recall latency is not a claim about real
 //! memory data. See BENCHMARKS.md.
 //!
 //! Run: `cargo run --release -p icarus-ledger --example f11_bench -- <out.json>`
-//! Environment: `F11_BENCH_DIR` (default: a fresh folder under the system temp dir). The keys,
-//! anchors and stores all live under that folder; nothing touches `~/.icarus`.
+//! Environment: `F11_BENCH_DIR` (default: a fresh folder under the system temp dir), `F11_BUSY`
+//! (busy threads during the signed inserts, default 0). The keys, anchors and stores all live
+//! under that folder; nothing touches `~/.icarus`.
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use icarus_crypto::vault::{self, Credentials, NewSource, Vault};
 use icarus_ledger::{AnchorPlace, KeyLocation, SignedShard};
@@ -85,9 +96,55 @@ fn millis(since: Instant) -> f64 {
 }
 
 fn percentile(samples: &mut [f64], p: f64) -> f64 {
+    if samples.is_empty() {
+        return f64::NAN;
+    }
     samples.sort_by(|a, b| a.total_cmp(b));
     let at = ((samples.len() - 1) as f64 * p).round() as usize;
     samples[at]
+}
+
+/// Wait until the graph is complete. Returns the time since `since`, in ms.
+fn await_graph(ready: impl Fn() -> bool, since: Instant) -> f64 {
+    while !ready() {
+        std::thread::sleep(Duration::from_micros(500));
+        assert!(
+            since.elapsed() < Duration::from_secs(1_800),
+            "the graph did not finish"
+        );
+    }
+    millis(since)
+}
+
+/// Busy threads for the loaded run: they spin until stopped.
+struct Load {
+    stop: Arc<AtomicBool>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Load {
+    fn start(threads: usize) -> Load {
+        let stop = Arc::new(AtomicBool::new(false));
+        let handles = (0..threads)
+            .map(|t| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = t as u64 + 1;
+                    while !stop.load(Ordering::Relaxed) {
+                        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    }
+                    std::hint::black_box(x);
+                })
+            })
+            .collect();
+        Load { stop, handles }
+    }
+    fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for h in self.handles {
+            let _ = h.join();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -95,6 +152,10 @@ struct Timings {
     insert: Vec<f64>,
     recall: Vec<f64>,
     open: Vec<f64>,
+    /// Store open plus the return of `enable_hnsw`.
+    open_graph: Vec<f64>,
+    /// Store open to a complete graph.
+    graph_ready: Vec<f64>,
 }
 
 impl Timings {
@@ -173,7 +234,9 @@ fn run_plain(base: &std::path::Path, corpus: &[Vec<f32>], queries: &[Vec<f32>]) 
         t.insert.push(millis(at));
     }
     shard.segment().flush().expect("plain flush");
+    let at = Instant::now();
     shard.segment().enable_hnsw().expect("plain hnsw");
+    let _ = await_graph(|| shard.segment_ref().hnsw_ready(), at);
     run_queries(&mut t, queries, |q| {
         shard
             .segment()
@@ -192,18 +255,21 @@ fn run_plain(base: &std::path::Path, corpus: &[Vec<f32>], queries: &[Vec<f32>]) 
 }
 
 /// The store every ICARUS 0.2 write goes through: signed, logged, audited, encrypted.
-/// Returns the timings and whether the whole store verifies afterwards.
+/// Returns the timings, whether the whole store verifies afterwards, and the first build's
+/// return and ready times.
 fn run_signed(
     base: &std::path::Path,
     keys: &KeyLocation,
     signer: &mut Vault,
     corpus: &[Vec<f32>],
     queries: &[Vec<f32>],
-) -> (Timings, bool) {
+    busy: usize,
+) -> (Timings, bool, (f64, f64)) {
     let root = base.join("data");
     let mut t = Timings::default();
     let mut store = SignedShard::open(&root, "bench", DIM, keys.clone(), signer).expect("open");
     let mut slow = Vec::new();
+    let load = (busy > 0).then(|| Load::start(busy));
     for (i, v) in corpus.iter().enumerate() {
         let mem = MemoryInput::new(memory_text(i), v.clone());
         let at = Instant::now();
@@ -214,13 +280,20 @@ fn run_signed(
         }
         t.insert.push(took);
     }
+    if let Some(load) = load {
+        load.stop();
+    }
     eprintln!("[f11] signed inserts over 30 ms (index:ms): {}", slow.len());
     eprintln!(
         "[f11] first slow: {}",
         slow.iter().take(40).cloned().collect::<Vec<_>>().join(" ")
     );
     store.flush().expect("flush");
+    let at = Instant::now();
     store.enable_hnsw().expect("hnsw");
+    let enable_ms = millis(at);
+    let ready_ms = await_graph(|| store.hnsw_ready(), at);
+    eprintln!("[f11] first graph: enable returned in {enable_ms:.1} ms, ready after {ready_ms:.1} ms");
     run_queries(&mut t, queries, |q| {
         store
             .recall(q, &Filter::default(), TOP_K)
@@ -231,13 +304,18 @@ fn run_signed(
     drop(store);
     for _ in 0..3 {
         // The vault is already open: this is the open of the store alone, without the
-        // passphrase derivation.
+        // passphrase derivation, and then the graph enabled and built in the background.
         let at = Instant::now();
-        let store = SignedShard::open(&root, "bench", DIM, keys.clone(), signer).expect("reopen");
+        let mut store =
+            SignedShard::open(&root, "bench", DIM, keys.clone(), signer).expect("reopen");
         t.open.push(millis(at));
+        store.enable_hnsw().expect("reopen hnsw");
+        t.open_graph.push(millis(at));
+        let _ = await_graph(|| store.hnsw_ready(), at);
+        t.graph_ready.push(millis(at));
         drop(store);
     }
-    (t, verified)
+    (t, verified, (enable_ms, ready_ms))
 }
 
 /// Each query `ROUNDS` times, so that the percentiles rest on `QUERIES * ROUNDS` samples.
@@ -257,6 +335,10 @@ fn main() {
     let base = std::env::var_os("F11_BENCH_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("icarus-f11-{}", std::process::id())));
+    let busy: usize = std::env::var("F11_BUSY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).expect("bench folder");
 
@@ -289,8 +371,9 @@ fn main() {
         Vault::open(&keys_dir, &Credentials::default(), &apart, None).expect("open vault");
     let components = component_timings(&base, &keys_dir, &mut signer);
     eprintln!("[f11] components: {components}");
-    eprintln!("[f11] signed + encrypted path (key file)");
-    let (mut signed, verified) = run_signed(&base, &keys, &mut signer, &corpus, &queries);
+    eprintln!("[f11] signed + encrypted path (key file), busy threads during inserts: {busy}");
+    let (mut signed, verified, (enable_ms, build_ms)) =
+        run_signed(&base, &keys, &mut signer, &corpus, &queries, busy);
     drop(signer);
 
     // Passphrase vault: derivation timed on its own, the store open after it.
@@ -328,18 +411,31 @@ fn main() {
         drop(store);
         for _ in 0..3 {
             let at = Instant::now();
-            let store = SignedShard::open(&root, "bench", DIM, pp_keys_loc.clone(), &mut pp_signer)
-                .expect("pp reopen");
+            let mut store =
+                SignedShard::open(&root, "bench", DIM, pp_keys_loc.clone(), &mut pp_signer)
+                    .expect("pp reopen");
             pp_store.open.push(millis(at));
+            store.enable_hnsw().expect("pp hnsw");
+            pp_store.open_graph.push(millis(at));
             drop(store);
         }
     }
     let pp_open = percentile(&mut pp_store.open, 0.5);
+    let pp_open_graph = percentile(&mut pp_store.open_graph, 0.5);
 
+    let open_graph = percentile(&mut signed.open_graph, 0.5);
+    let open_graph_max = percentile(&mut signed.open_graph, 1.0);
+    let graph_ready = percentile(&mut signed.graph_ready, 0.5);
+    let graph_ready_max = percentile(&mut signed.graph_ready, 1.0);
     let result = format!(
         "{{\"records\":{n},\"dim\":{DIM},\"queries\":{QUERIES},\"rounds\":{ROUNDS},\"top_k\":{TOP_K},\
+         \"busy_threads\":{busy},\
          \"plain\":{},\"signed_encrypted\":{},\"signed_encrypted_verify_all_ok\":{verified},\
+         \"graph_enable_return_ms\":{enable_ms:.2},\"graph_build_ms\":{build_ms:.1},\
+         \"open_with_graph_ms_p50\":{open_graph:.1},\"open_with_graph_ms_max\":{open_graph_max:.1},\
+         \"graph_ready_after_open_ms_p50\":{graph_ready:.1},\"graph_ready_after_open_ms_max\":{graph_ready_max:.1},\
          \"passphrase_derivation_ms\":{derivation_ms:.1},\"passphrase_store_open_ms_p50\":{pp_open:.1},\
+         \"passphrase_open_with_graph_ms_p50\":{pp_open_graph:.1},\
          \"recall_p50_ratio\":{:.4},\"insert_p95_ms\":{:.3}}}",
         plain.json(),
         signed.json(),

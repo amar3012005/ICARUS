@@ -137,6 +137,8 @@ fn nothing_is_in_clear_and_everything_comes_back() {
     let pq = seg.recall_pq(&vector(900), &Filter::default(), 1).unwrap();
     assert_eq!(pq[0].slot_id, 900);
     seg.enable_hnsw().unwrap();
+    // The graph is built in the background (F11): wait for the build before counting its vectors.
+    seg.index_drain();
     assert!(seg.hnsw_len() >= 1499);
     let near = seg.recall(&vector(900), &Filter::default(), 1).unwrap();
     assert_eq!(near[0].slot_id, 900);

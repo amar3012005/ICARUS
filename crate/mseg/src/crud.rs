@@ -102,7 +102,8 @@ impl Segment {
         if top_k == 0 {
             return Ok(Vec::new());
         }
-        if self.hnsw_enabled() {
+        // The graph is used once it is ready (F11); until then the exact scan answers.
+        if self.hnsw_ready() {
             self.recall_hnsw(query, filter, top_k)
         } else {
             self.recall_brute(query, filter, top_k)
@@ -128,7 +129,7 @@ impl Segment {
         let base = (top_k * 24).max(ef_floor(n_live));
         let widened = if filter.is_active() { base * 4 } else { base };
         let ef = widened.min(n_live).max(top_k);
-        let candidates = self.hnsw_search(query, ef).expect("hnsw enabled")?; // Option is Some because hnsw_enabled() was checked
+        let candidates = self.hnsw_search(query, ef).expect("hnsw ready")?; // Some because hnsw_ready() was checked
         let q_norm = l2_norm(query);
         let n = self.slot_count() as usize;
 
@@ -317,8 +318,9 @@ impl Segment {
                 }
             }
         } else {
-            // no HNSW overlay → seed from a small brute pass.
-            for h in self.recall_brute(query, filter, top_k.max(top_k * 2))? {
+            // The graph is not ready (or not enabled) → seed from an exact pass of the same size as
+            // the graph's lean seeding, so that the answers do not depend on how far the build is.
+            for h in self.recall_brute(query, filter, 32)? {
                 let idx = h.slot_id as usize;
                 if seen.insert(idx) {
                     frontier.push(idx);

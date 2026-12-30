@@ -46,6 +46,8 @@ fn an_older_saved_graph_at_10_000_records_still_returns_the_right_results() {
         let mut seg = Segment::create(dir.path(), "s", DIM).unwrap();
         let ids = (0..10_000).map(|i| insert(&mut seg, i)).collect();
         seg.enable_hnsw().unwrap();
+        // A graph is saved only once it is complete (F11): wait for the background build.
+        seg.index_drain();
         seg.flush().unwrap();
         ids
     };
@@ -85,6 +87,8 @@ fn a_write_without_the_graph_loaded_removes_the_saved_one() {
             insert(&mut seg, i);
         }
         seg.enable_hnsw().unwrap();
+        // A graph is saved only once it is complete (F11): wait for the background build.
+        seg.index_drain();
         seg.flush().unwrap();
     }
     assert!(graph.exists());

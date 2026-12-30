@@ -112,11 +112,13 @@ once the migrated store has been checked with `icarus verify`. The signing rules
 - **The search data is derived and not signed**: the graph index, the codebook and the compressed
   codes in each slot. Without the data key they cannot be changed unnoticed. A process that holds
   it can change which records a search returns or their order, not what a returned record says.
-- **A saved `.mnsw` index holds the slot vectors, not the graph** (F11). On load every entry is
-  checked and the graph is rebuilt, so a damaged or crafted file is refused and usearch never reads
-  its bytes. A `.mnsw` in the old `MNSWIDX1` format is refused. The rebuild costs open time, measured
-  on an Apple M5 Max: 13.5 s for 10,000 clustered vectors of 1024 dimensions, 53.5 s for uniform random
-  ones (`#amars-macbook-pro-3`, 19e6766).
+- **Nothing loads a search graph from disk at open** (F11). A saved `.mnsw` holds the slot vectors,
+  not the graph, and it is written only once the graph is complete. Opening a store with the graph
+  enabled returns at once; the graph is built again from the records in a background thread. A damaged
+  or crafted file therefore never reaches usearch's loader, and no usearch graph is read from a store
+  file. Until the graph is complete, recall is an exact scan of the live records and gives the same
+  answers. A write made during the build is queued behind it. Closing a store stops a build that has
+  not finished. The build time is measured in BENCHMARKS.md (F11).
 - **A running process keeps the files it opened.** Before restoring a backup under a running
   daemon, stop it (`icarus daemon stop`).
 - **A swapped vault is only detected with the fingerprint pin.** Someone who can write to

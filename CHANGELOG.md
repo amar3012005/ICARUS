@@ -8,13 +8,30 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
 
 ## Unreleased
 
+### Changed
+- Opening a store with the search graph enabled no longer waits for the graph. `enable_hnsw`
+  returns once the vectors are copied, and the graph is built in a background thread. Until it is
+  complete, recall is an exact scan of the live records (the same answers), and then the graph.
+  `SignedShard::hnsw_ready` reports whether it is complete and `SignedShard::index_drain` waits for
+  it. Napi `enableHnsw` has the same behaviour.
+- A saved `.mnsw` index is written only once the graph is complete, and it is not loaded at open:
+  the graph is built again from the records, so no usearch graph is read from a store file.
+
 ### Fixed
+- Adds to the search graph reach it in the order they were made. A full queue now waits for the
+  indexing thread instead of applying an add in the caller, which could leave an older vector in
+  the graph for a reused slot.
+- Closing a store during a graph build stops the build after the add in hand; it no longer waits
+  for the whole graph.
 - A store that cannot be opened or trusted is no longer an empty answer: `recall` fails without
   the key, and on a damaged or rolled back store it warns, or fails when it has nothing to show.
 - An altered rollback anchor is reported as damaged and stops writes. It was read as no anchor.
 - A missing encrypted chunk file is reported as tampering, not as a disk error.
 
 ### Added
+- Seeded fuzz tests for the encrypted vector, edge and index files of a store (the chunk files
+  and the sealed index: an opened file must read back the original content), and for the harness
+  manifest, policy and stored snapshot files. Run them with the other release tests.
 - `icarus erase --org <name>` erases a tenant for good (crypto-shredding): its data key and signing
   secrets are destroyed in the vault, a signed erasure record that holds no memory text is logged in
   `keys/erasures.jsonl` (`icarus audit erasures` lists and checks it), and the store is removed. The

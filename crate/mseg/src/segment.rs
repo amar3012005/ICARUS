@@ -669,9 +669,10 @@ impl Segment {
         let files = self.files()?;
         files.mmap.flush()?;
         files.mseg_file.sync_all()?;
-        // Persist the HNSW graph so a reopen loads it (ms) instead of rebuilding from scratch
-        // (minutes at scale). Best-effort: a save failure must not fail the data flush.
-        if let Some(ix) = &self.hnsw {
+        // Persist a complete HNSW graph (not loaded at open: the open rebuilds it in the background).
+        // Best-effort: a save failure must not fail the data flush.
+        // A build in progress has no complete graph to save; the next flush after it saves one.
+        if let Some(ix) = self.hnsw.as_ref().filter(|ix| ix.is_ready()) {
             let mnsw_path = self.dir.join(format!("{}.mnsw", self.name));
             let saved = ix.save(&mnsw_path);
             if let Err(e) = &saved {
@@ -723,7 +724,7 @@ impl Segment {
         let (Store::Sealed(sealed), Some(index)) = (&mut self.store, &self.hnsw) else {
             return Ok(());
         };
-        if failed || sealed.has_graph() {
+        if failed || !index.is_ready() || sealed.has_graph() {
             return Ok(());
         }
         if let Err(e) = index.save_into(|len| sealed.graph_room(len)) {
@@ -761,81 +762,34 @@ impl Segment {
 
     // --- HNSW overlay (P3) -------------------------------------------------------
 
-    /// Give a loaded graph every live record it does not hold as the store has it: a graph can
-    /// be older than the store (saved by an earlier release, or before a crash). False when so
-    /// much is missing that building anew is the better way.
-    fn bring_up_to_date(&self, index: &crate::index::AsyncIndexer) -> Result<bool> {
-        let mut scratch = Zeroizing::new(vec![0.0f32; self.dim]);
-        let mut behind: Vec<usize> = Vec::new();
-        let mut live = 0usize;
-        for idx in 0..self.slot_count() as usize {
-            let slot = self.slot(idx)?;
-            if slot.is_tombstoned() {
-                continue;
-            }
-            live += 1;
-            let vector = Zeroizing::new(self.read_vector(idx)?);
-            if !index.holds(slot.id(), &vector, &mut scratch) {
-                behind.push(idx);
-            }
-        }
-        if behind.len() > live / 4 + 64 {
-            return Ok(false);
-        }
-        for idx in behind {
-            let id = self.slot(idx)?.id();
-            index.put(id, &Zeroizing::new(self.read_vector(idx)?));
-        }
-        Ok(true)
-    }
-
-    /// Enable the async HNSW overlay, seeding it with every existing live slot. After this,
-    /// `insert` enqueues new vectors for background indexing and `recall` uses HNSW candidates.
-    /// Idempotent-ish: re-enabling rebuilds the overlay from the current segment.
+    /// Enable the HNSW overlay. The graph is built in the background from the live records as
+    /// they are now (F11): this returns once their vectors are copied, not when the graph is ready.
+    /// Until [`Segment::hnsw_ready`] is true, recall is an exact scan; writes made meanwhile are
+    /// queued behind the build, in order. Enabling again starts from the records as they are then.
     pub fn enable_hnsw(&mut self) -> Result<()> {
-        // Fast path: a persisted graph exists → load it (ms) instead of rebuilding it.
-        let saved = match &self.store {
-            Store::Sealed(s) if s.has_graph() => Some(crate::index::AsyncIndexer::from_bytes(
-                s.bytes(Region::Graph),
-                self.dim,
-            )),
-            Store::Sealed(_) => None,
-            // A plain store's saved graph is not loaded: nothing authenticates that file. The graph is
-            // rebuilt from the records instead (F11). A saved .mnsw holds vectors, never usearch's graph.
-            Store::Files(_) => None,
-        };
-        match saved {
-            Some(Ok(index)) => {
-                if self.bring_up_to_date(&index)? {
-                    self.hnsw = Some(index);
-                    return Ok(());
-                }
-            }
-            Some(Err(e)) => eprintln!("[mneme] warn: saved graph not loaded ({e}); rebuilding"),
-            None => {}
-        }
         let n = self.slot_count() as usize;
-        let indexer = crate::index::AsyncIndexer::new(self.dim, n.max(self.capacity))?;
-        // Seed in parallel chunks: collect a chunk of live (id, vector) pairs, parallel-add it,
-        // then drop it — bounds extra RAM to chunk_size·dim·4 while using all cores.
-        const CHUNK: usize = 50_000;
-        let mut batch: Vec<(u32, Vec<f32>)> = Vec::with_capacity(CHUNK.min(n));
+        let mut snapshot: Vec<(u32, Vec<f32>)> = Vec::new();
         for idx in 0..n {
             let slot = self.slot(idx)?;
             if slot.is_tombstoned() {
                 continue;
             }
-            batch.push((slot.id(), self.read_vector(idx)?));
-            if batch.len() >= CHUNK {
-                indexer.bulk_add_sequential(&batch)?;
-                batch.clear();
-            }
+            snapshot.push((slot.id(), self.read_vector(idx)?));
         }
-        if !batch.is_empty() {
-            indexer.bulk_add_sequential(&batch)?;
-        }
-        self.hnsw = Some(indexer);
+        // The previous overlay goes first: its build, if any, stops before the new one starts.
+        self.hnsw = None;
+        self.hnsw = Some(crate::index::AsyncIndexer::build(
+            self.dim,
+            n.max(self.capacity),
+            snapshot,
+        )?);
         Ok(())
+    }
+
+    /// True once the HNSW graph holds every vector it was given: recall uses it from then on.
+    /// Before that, [`Segment::recall`] is an exact scan.
+    pub fn hnsw_ready(&self) -> bool {
+        self.hnsw.as_ref().is_some_and(|ix| ix.is_ready())
     }
 
     /// True if the HNSW overlay is enabled.
@@ -857,7 +811,10 @@ impl Segment {
         query: &[f32],
         k: usize,
     ) -> Option<Result<Vec<mnsw_index::Candidate>>> {
-        self.hnsw.as_ref().map(|ix| ix.search(query, k))
+        self.hnsw
+            .as_ref()
+            .filter(|ix| ix.is_ready())
+            .map(|ix| ix.search(query, k))
     }
 
     /// Block until all enqueued index adds are applied (test/flush helper).

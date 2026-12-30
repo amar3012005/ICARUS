@@ -1467,7 +1467,9 @@ impl MnemeStore {
         Ok(slot)
     }
 
-    /// Build the HNSW overlay over all current vectors (call after a bulk load).
+    /// Start the HNSW overlay over all current vectors (F11). The graph is built in a background
+    /// thread: this returns once the vectors are copied, and recall is an exact scan until the
+    /// graph is complete, with the same answers. Closing the store stops a build that is running.
     #[napi]
     pub fn enable_hnsw(&mut self) -> Result<()> {
         self.shard
