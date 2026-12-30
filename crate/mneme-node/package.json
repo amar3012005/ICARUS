@@ -27,6 +27,10 @@
     "telemetry.js",
     "graph.js",
     "graph-native.js",
+    "harness.js",
+    "theme.js",
+    "tui.js",
+    "wasm-assets.bun.mjs",
     "*.node",
     "README.md"
   ],
