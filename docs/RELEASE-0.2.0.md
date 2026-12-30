@@ -68,6 +68,23 @@ scripts/release-checksums.sh make <dist-dir> 0.2.0
   downloads Microsoft's SDK under its licence). Build it on Windows, then check it with
   `icarus-win32-x64.exe --version`.
 
+### Checksums observed on 30 Dec 2026 (not reconciled)
+
+Two builds of several assets exist, from the same commit family, and bun's output is not byte-identical
+between them. A release needs one build per asset, recorded once.
+
+| Asset | Build | sha256 | Ran |
+|---|---|---|---|
+| icarus-darwin-arm64 | built on the Mac at a129810 (`icarus-e2e/f12-0.2.0/`) | `562b70936227d3980125f024ea141a3a5cf71f48947016c6068de41b2b845a46` | `--version` 0.2.0, graph check, server suite 9/9 |
+| icarus-darwin-arm64 | the other build recorded in the platform table above | `636a52f1fdbca3c8227bfa46c56106d5e9e3b0dbc12ef8faeced5fe6461f2738` | not located on disk |
+| icarus-darwin-x64 | the platform table above | `dadf063d84fa9c43c7dd0c4ceda83017ad998ac738104b410fbc38b19f48784f` | not located on disk |
+| icarus-linux-x64 | built in the worktree at a129810 (`dist-f12/`) | `628072c7c75e7143f5b17109f24c6fb0ed7b14568bbeded58b441cdb9d5ebad0` | `--version` 0.2.0, graph check, server suite 9/9 |
+| icarus-linux-x64 | `dist-0.2.0/` in the workspace | `badff2f9b188fb850129f0d8f54daea78cbcd58b6ba681458c19a8177f101550` | `--version` 0.2.0 |
+| icarus-linux-arm64 | `dist-0.2.0/` in the workspace | `fce617d6fc28fa882de9bc26b481f2764f5d9d81d59aecb5756b692c7761b7f2` | not run (no arm64 machine) |
+| icarus-darwin-x64 | `checksum-test/` holds a 49-byte stand-in only | — | not located; its sha is in the table above |
+
+The release asset for each platform is the one built by the chosen pipeline; the others are discarded.
+
 ## Signing
 
 The checksums are signed by the person who holds the release key, never by the build machine. The script
