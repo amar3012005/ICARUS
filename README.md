@@ -136,6 +136,11 @@ processes. Supported clients are Codex, Claude Code, and Cursor.
 verify the checksum. For 0.4.0 there is no provenance attestation: the GitHub release workflow does not run
 for it. The maintainer's signature on `SHA256SUMS` (see `scripts/release-checksums.sh`) is checked by hand.
 `install.sh` and `icarus update` check only the SHA-256 sidecar of the same release, not that signature.
+For 0.4.0 the check of the maintainer's signature is done by hand, as section 7 of `docs/RELEASE-0.4.0.md` describes:
+take the public key from the v0.4.0 tag, compare it with the copies on the ICARUS website (over HTTPS) and in the signed-in
+GitHub release notes, use it only if all three agree, then run `minisign -V -p icarus-release.pub -m SHA256SUMS` and
+`shasum -a 256 -c --ignore-missing SHA256SUMS`. A valid signature shows the key holder signed the checksums, not that the code is safe.
+
 The commands below are for v0.3.60 to v0.3.98:
 
 ```bash

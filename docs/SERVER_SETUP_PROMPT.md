@@ -21,7 +21,8 @@ hosted service to sign up for. Work in steps, and stop to ask me at each marked 
    If an earlier setup was interrupted, do not run it again blindly: ask me first. The recovery (move both
    files in the server's `tls` folder aside, then run setup again) is in `RELEASE-0.4.0.md`, section 5.
    If `<address>` is `::1`, the self-signed certificate does not list it: give a certificate that lists it
-   (`--cert` and `--key`), or use `127.0.0.1`.
+   (`--cert` and `--key`), or use `127.0.0.1`. This limit is accepted for 0.4.0 and is planned for 0.4.1, as is
+   the mismatched-pair case in step 3's recovery note (`RELEASE-0.4.0.md`, section 5).
 4. Token: the setup prints one token. Give it to me once, in this chat, and do not write it to a file,
    a log or a repository. Tell me it expires in 90 days and can be revoked with
    `icarus server token revoke <id>`.

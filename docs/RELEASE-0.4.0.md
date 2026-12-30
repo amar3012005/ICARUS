@@ -9,7 +9,9 @@ CHANGELOG and docs all say 0.4.0. Platforms: `icarus-darwin-arm64`, `icarus-darw
 Windows asset. `install.ps1` and `icarus update` stop with a message on a Windows-less release and change nothing.
 
 Code commit that was built, tested and packed: **`dbdb5aa`** (`server setup: make the self-signed certificate in process,
-not with openssl`). The commit that carries this file adds only documentation on top of `dbdb5aa`; no code file differs.
+not with openssl`). The documentation commits on top of `dbdb5aa` add only documentation; no code file differs. The
+current documentation commit is named in the release record `factory/icarus-8b84ac4f/release-0.4.0.md`. The **tag commit**
+is a later commit, the one that adds `release/icarus-release.pub`; it is not any documentation commit.
 
 ## 1. Build (one canonical set, from a clean checkout of the release commit)
 
@@ -59,6 +61,11 @@ is a release asset, not a repository file. Until `release/icarus-release.pub` an
 `check` exits 1 and 0.4.0 must not be tagged, released or published. Once the key holder has signed, `check`
 must pass against `release/icarus-release.pub` at the tag commit before any step of section 3.
 
+The same public key (its exact bytes, with its key ID) is also published on a second channel that is not the release
+download: the 0.4.0 page of the ICARUS website, served over HTTPS, and the 0.4.0 GitHub release notes, read while signed
+in. Publish it there at the same time as the release, and check both copies against `release/icarus-release.pub` at the
+tag commit. Section 7 compares the two.
+
 ## 3. Publish (in order)
 
 Prerequisites, all required before step 1: (a) the key holder's signature exists as `dist/SHA256SUMS.minisig`;
@@ -72,7 +79,10 @@ released or published before these hold.
 2. Push the branch (no force): `git push origin factory/icarus-8b84ac4f`.
 3. Tag the release commit (annotated, the same bot identity): `git tag -a v0.4.0 -m "ICARUS 0.4.0" <commit> && git push origin v0.4.0`.
    The tag commit is the commit that adds `release/icarus-release.pub`, so the pinned key is in the tagged tree.
-   Its hash is recorded in the release notes once that commit exists. `e948985` is not the tag commit.
+   The tag commit is a later commit than the documentation commit: it is the one that adds `release/icarus-release.pub`
+   on top of the documentation commit named in the release record (`factory/icarus-8b84ac4f/release-0.4.0.md`). Neither
+   `dbdb5aa` nor the documentation commit is the tag commit. Its hash is recorded in the release notes once that commit
+   exists.
 4. GitHub release, not a draft, marked latest, with the assets from `dist/` (names as in `dist/`). `releases/latest`
    must serve v0.4.0, or it serves v0.3.98:
    `gh release create v0.4.0 --repo amar3012005/ICARUS --title "ICARUS 0.4.0" --notes-file <notes.md> --latest dist/icarus-darwin-arm64 dist/icarus-darwin-arm64.sha256 dist/icarus-darwin-x64 dist/icarus-darwin-x64.sha256 dist/icarus-linux-x64 dist/icarus-linux-x64.sha256 dist/icarus-linux-arm64 dist/icarus-linux-arm64.sha256 dist/SHA256SUMS dist/SHA256SUMS.minisig`
@@ -111,7 +121,7 @@ GitHub Actions is not run for this release (its workflows need the billing that 
 - The post-quantum TLS group (`X25519MLKEM768`) still comes from the OpenSSL inside Node, which needs OpenSSL 3.5 or
   newer there. That is Node's own library, not the `openssl` command. The server refuses a classical-only client on
   every run (section 6).
-- **`icarus server setup` can reuse a mismatched certificate pair (not fixed in 0.4.0; found by source review, not reproduced).**
+- **`icarus server setup` can reuse a mismatched certificate pair (accepted for 0.4.0; deferred to 0.4.1; found by source review, not reproduced; DECISIONS.md, 31 Dec 2026).**
   `prepareTls` (`crate/mneme-node/server.js`) writes `tls/cert.pem` first and `tls/key.pem` second, in the server folder
   `<ICARUS_HOME or MNEME_HOME, default ~/.icarus>/server/tls`. It reuses the pair when both files exist, without checking
   that they match. If an earlier repair stopped after one file was written, the pair can be mismatched (the old key
@@ -120,7 +130,7 @@ GitHub Actions is not run for this release (its workflows need the billing that 
   run `icarus server setup --org <name> --host <address>` again. Check the new pair: the two lines printed by
   `diff <(openssl x509 -in cert.pem -noout -pubkey) <(openssl pkey -in key.pem -pubout)` must be the same (no output from diff).
   Clients that trusted the old certificate must be given the new one.
-- **The self-signed certificate has no `::1` address (not fixed in 0.4.0; deferred to 0.4.1).** `prepareTls` lists `localhost`
+- **The self-signed certificate has no `::1` address (accepted for 0.4.0; deferred to 0.4.1; DECISIONS.md, 31 Dec 2026).** `prepareTls` lists `localhost`
   and `127.0.0.1`, and adds the `--host` value only when it is not one of `127.0.0.1`, `localhost`, `0.0.0.0`, `::` or `::1`.
   So `::1` is never listed, even when asked for, and a client that connects to `https://[::1]:8443` fails hostname validation.
   Workaround: give setup or start your own certificate that lists `::1` (`--cert <file> --key <file>`), or use `127.0.0.1`.
@@ -170,6 +180,12 @@ Two things found on the Mac while testing, not fixed in 0.4.0:
   with another key failed with `ICARUS_STORE_WRONG_KEY`. The daemons started by these tests were stopped. Org folders
   created by these tests remain under `/Users/amar/.icarus/data/` (among them `acme`, `rel…`, `vsave000147`). They were not deleted.
 - Test harnesses should use a unique org per run and stop their daemons; the v2 script does the first, not the second.
+- **Disposition for reruns (decided 31 Dec 2026, DECISIONS.md).** Org stores go under `ICARUS_HOME` (or `MNEME_HOME`), which
+  the binary reads for the data root; a `HOME` override does not move them. Every rerun must (1) create a fresh empty folder
+  per run, (2) export `ICARUS_HOME=<that folder>` before any `icarus` command, (3) use a unique org name, and (4) before it
+  deletes the folder, run `ICARUS_HOME=<that folder> icarus daemon stop` and check that no daemon is left. Only then remove
+  the folder. The org folders from the 0.4.0 check listed in this section remain on the release Mac and are not deleted
+  by this rule. Changing the product's default data root is not part of 0.4.0.
 
 ### 6.3 Code and signing state
 
@@ -211,15 +227,16 @@ The root tarball differs from the earlier one because `files` now lists `self-si
 
 ### 6.5 Open points (owner decisions)
 
-1. **Root npm package carries all four addons** (about 19 MB). It works (`native.js` picks the platform file first). Keep, or
-   build the root without `.node` files and rely on the platform packages.
+1. **Decided: the root npm package keeps all four addons for 0.4.0** (about 19 MB; `native.js` picks the platform file first).
+   The tarball bytes in section 6.4 are final. Reason and record: DECISIONS.md, 31 Dec 2026.
 2. **Installers and `icarus update` do not verify the signature.** Only the same-release SHA-256 is checked. Adding
    `SHA256SUMS.minisig` verification is a later release.
 3. **`icarus update` on Windows** relies on the release having no Windows asset (section 4).
 4. **Ad-hoc signing** is not Developer ID and not notarized. Gatekeeper on a browser download is not tested.
 5. Windows is not built. `ci.yml` still tests on Windows (CI). PowerShell 5.1 and a Windows host were not run.
 6. GitHub CI is locked by billing: no SBOM, no attestations, no workflow run for this release.
-7. Org stores are not isolated by `HOME`, and a daemon survives its test folder (section 6.2). Decide the data root before the next release.
+7. Org stores are not isolated by `HOME`, and a daemon survives its test folder (section 6.2). The rule for reruns is in
+   section 6.2 (set `ICARUS_HOME` per run, stop the daemon before removing the folder). Changing the product default is later.
 8. Website: the patch says writes are "not blocked by indexing, except during the first graph build". The repo's THESIS
    has no such statement. Keep or revert to the THESIS wording.
 9. The arm64 and x64 binary digests in the earlier 0.4.0 record (`1ed86c6f…`, `9bb082e6…`) are superseded by section 6.4.
@@ -229,9 +246,11 @@ The root tarball differs from the earlier one because `files` now lists `self-si
 Use this when you download a 0.4.0 binary from the release page instead of the installer. Installers and `icarus update` check
 only the SHA-256 of the same release, so this check is the only one that tests the key holder's signature.
 
-1. Get the public key from the tagged tree, not from the download page: `git show v0.4.0:release/icarus-release.pub > icarus-release.pub`
-   (run in a clone of the repository). Compare its key ID with the one written in the 0.4.0 release notes; the notes give it
-   once the key holder has signed. If they differ, stop.
+1. Get the public key from the tagged tree: `git show v0.4.0:release/icarus-release.pub > icarus-release.pub` (run in a
+   clone of the repository). Then compare it with the same key on two other channels, which must agree with each other and
+   with the tagged file: (a) the 0.4.0 page of the ICARUS website, read over HTTPS; (b) the 0.4.0 GitHub release notes, read
+   while signed in to GitHub. The key holder publishes the identical public key on both (section 2). Compare the full key
+   and its key ID. If any of the three differ, or one channel cannot be read, stop: do not use the files.
 2. Download `SHA256SUMS`, `SHA256SUMS.minisig` and the binary for your platform (with its `.sha256` file) from the 0.4.0 release.
 3. Verify the signature on the checksum list:
 

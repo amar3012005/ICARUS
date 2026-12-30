@@ -25,9 +25,10 @@ cannot forge a record that verifies, because the signing key is never in the dat
 
 A signature covers the whole record: text, vector, relationships, times, the slot it sits in,
 whether it was superseded or deleted, the tenant and the store it belongs to. It cannot be moved
-to another tenant or another record. A deletion leaves a signed tombstone. The signed entry is
-written and flushed to `shard.ledger` through the write log `shard.wal` before the record changes,
-so a crash does not leave an unsigned record behind. `icarus verify --org <name>` checks the whole
+to another tenant or another record. A deletion leaves a signed tombstone. Each write is signed, and
+its signed content is made durable in the write log `shard.wal` (an fsync, the commit point) before any record
+changes. The signed entries reach `shard.ledger` after the change and are synced at the next checkpoint; if a crash
+comes first, opening the store replays the write log, so no record is left without its signature. `icarus verify --org <name>` checks the whole
 store and exits with code 2 when anything does not match.
 
 ### Encryption at rest
