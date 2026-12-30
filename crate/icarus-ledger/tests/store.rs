@@ -1382,12 +1382,18 @@ fn a_damaged_anchor_is_reported_and_never_written_over() {
     assert_eq!(store.integrity_warning(), None);
     drop(store);
 
-    // What a power cut can leave says no more than a missing anchor, and is replaced.
+    // An emptied or zeroed anchor is damaged, not absent (F11): emptying it must not switch the
+    // rollback check off. Writes refuse until a person accepts the store, which replaces it.
     for left in [Vec::new(), vec![0; bytes.len()]] {
         fs::write(&path, &left).unwrap();
         let mut store = world.open();
-        assert!(matches!(store.rollback(), AnchorStatus::NotChecked(_)));
-        store.insert(&mut vault, mem("y", 3.0)).unwrap();
+        assert!(
+            matches!(store.rollback(), AnchorStatus::Damaged(_)),
+            "{:?}",
+            store.rollback()
+        );
+        assert!(store.insert(&mut vault, mem("y", 3.0)).is_err());
+        store.anchor_accept(&mut vault).unwrap();
         drop(store);
         assert!(matches!(
             world.open().rollback(),

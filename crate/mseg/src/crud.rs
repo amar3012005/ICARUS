@@ -225,8 +225,10 @@ impl Segment {
             let code = &slot.vector_pq()[..m];
             candidates.push((table.distance(code), idx));
         }
-        candidates
-            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // A damaged vector can give a NaN distance: it cannot be ranked, so it is left out. A
+        // comparison that is not a total order makes the sort panic (F11 finding).
+        candidates.retain(|c| c.0.is_finite());
+        candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         candidates.truncate(rerank_depth);
 
         // Pass 2: exact cosine rerank of the survivors — identical tail to recall_hnsw.
@@ -332,6 +334,11 @@ impl Segment {
             let mut next = Vec::new();
             for &idx in &frontier {
                 let slot = self.slot(idx)?;
+                // A deleted slot is on the free list: its adjacency[0] is the next free slot,
+                // not a neighbour. Expanding from it would walk the free list (F11 finding).
+                if slot.is_tombstoned() {
+                    continue;
+                }
                 // A slot that has spilled holds where its edges are, not the edges.
                 let neighbours: Vec<u32> = if slot.has_flag(flags::EDGE_OVERFLOW) {
                     let edges = self.slot_edges(idx as u32)?;
@@ -419,11 +426,10 @@ impl Segment {
 /// Sort `(score, idx)` descending by score (tie-break ascending idx for determinism) and
 /// keep the top `k`.
 fn sort_take(scored: &mut Vec<(f32, usize)>, k: usize) {
-    scored.sort_unstable_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1.cmp(&b.1))
-    });
+    // A score that is not finite (a damaged vector) cannot be ranked, so it is left out: NaN
+    // must never rank first. `total_cmp` is a total order, so the sort cannot panic (F11).
+    scored.retain(|s| s.0.is_finite());
+    scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     scored.truncate(k);
 }
 

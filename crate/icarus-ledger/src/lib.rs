@@ -20,6 +20,8 @@ mod erase;
 mod error;
 mod fault;
 mod files;
+#[cfg(test)]
+mod fuzz;
 mod manifest;
 mod message;
 mod migrate;
