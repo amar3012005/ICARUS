@@ -605,7 +605,7 @@ function installLaunchAgent() {
 }
 
 module.exports = {
-  run, resolveIcarusCommand, detectAgents, installClaudeCode, installCodex, installCursor,
+  run, resolveIcarusCommand, detectAgents, installClaudeCode, installCodex, installCursor, readJsonSafe,
   installLaunchAgent, launchAgentPlistPath,
   detectRemovable, removeAll, detectHook, installHook, removeHook,
   detectStandingInstructions, installStandingInstructions, removeStandingInstructions,

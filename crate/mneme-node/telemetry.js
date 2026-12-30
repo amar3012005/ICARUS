@@ -117,4 +117,4 @@ function status(home, cfg) {
   };
 }
 
-module.exports = { DEFAULT_ENDPOINT, enable, disable, record, flush, status };
+module.exports = { DEFAULT_ENDPOINT, enable, disable, record, flush, status, queuePath };

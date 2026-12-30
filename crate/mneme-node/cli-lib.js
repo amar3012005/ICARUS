@@ -2662,6 +2662,7 @@ module.exports = {
   OPENROUTER_KEYCHAIN_SERVICE, DEFAULT_OPENROUTER_SYNTHESIS_MODEL, openRouterApiKey, setOpenRouterApiKey, resolveSynthesisModel, fetchOpenRouterModels, fetchOpenRouterModel,
   selectOpenRouterModels, reasoningForModel, buildGroundedChatRequest, consumeOpenRouterSse, classifyChatFailure, chatWithOpenRouter, createPersonaSkill, selectPersonaSkill, clearPersonaSkill, activePersonaSkill,
   parseClaudeTranscript, SKILLS_DIR, LAYER_MEMORY, LAYER_EVIDENCE, LAYER_COGNITIVE, LAYER_SKILL,
+  verifyLegacySlot, verifyLegacyChain, readJsonl, tryParseMemoryRecord, // exported for the F11 mutation readers
   requireSigner, verifySlot, verifyStore, SIGN_KEYS_DIR,
   setAuditSource, auditSource, withAuditSource, auditVerify, auditList, auditCheckpoint,
   anchorExport, anchorCheck, anchorAccept, migrateStore,

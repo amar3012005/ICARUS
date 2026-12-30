@@ -133,6 +133,10 @@ test('every native binding that takes JSON text returns a result or an ordinary 
     const count = binding.n * mult;
     const stats = { accepted: 0, refused: 0 };
     const reasons = {};
+    // The unmutated seed reaches the binding's parser: it is never refused by the JSON reader itself.
+    const seedReasons = {};
+    classify(binding.name, () => binding.call(binding.seed), seedReasons);
+    assert.equal(seedReasons.json ?? 0, 0, `${binding.name}: the seed was refused by the JSON reader before the binding ran`);
     for (let i = 0; i < count; i += 1) {
       const input = i === 0 ? binding.seed : mutate(next, binding.seed);
       stats[classify(binding.name, () => binding.call(input), reasons)] += 1;

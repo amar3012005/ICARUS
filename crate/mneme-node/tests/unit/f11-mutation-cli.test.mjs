@@ -82,6 +82,11 @@ const POST = JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Write'
 const STOP = JSON.stringify({ hook_event_name: 'Stop', session_id: 's1' });
 
 test('a Claude hook payload on stdin is judged by its exit code, never by a fault', () => {
+  // The unmutated payloads reach the hook parser: none is refused as invalid JSON before the hook decides.
+  for (const [event, seed] of [['pre-tool', PRE], ['post-tool', POST], ['stop', STOP]]) {
+    const seedRun = runCli(['harness', 'hook', '--task', 'TASK-1', '--event', event, '--repo', repo], { input: seed });
+    assert.doesNotMatch(seedRun.stderr, /invalid Claude hook JSON/, `${event} seed was refused before the parser`);
+  }
   fuzzSpawns('harness hook pre-tool stdin', PRE, 0xE1, (input) => {
     const r = runCli(['harness', 'hook', '--task', 'TASK-1', '--event', 'pre-tool', '--repo', repo], { input });
     assert.ok([0, 2].includes(r.status), `pre-tool exit ${r.status}`);
@@ -100,6 +105,8 @@ test('a SessionEnd payload on stdin always exits 0, as the hook promises', () =>
   const transcript = join(root, 'transcript.jsonl');
   writeFileSync(transcript, '{"type":"user","message":{"content":"hi"}}\n');
   const seed = JSON.stringify({ session_id: 's1', transcript_path: transcript, cwd: join(root, 'proj'), hook_event_name: 'SessionEnd' });
+  // The unmutated payload reaches the SessionEnd parser: it is not refused as having no valid JSON.
+  assert.doesNotMatch(runCli(['hook', 'session-end'], { input: seed }).stderr, /no valid JSON/, 'the seed was refused before the parser');
   fuzzSpawns('hook session-end stdin', seed, 0xE4, (input) => {
     const r = runCli(['hook', 'session-end'], { input });
     assert.equal(r.status, 0, `session-end exited ${r.status}: ${r.stderr.slice(0, 200)}`);
@@ -112,6 +119,10 @@ test('a task contract or checkpoint file is read as a JSON object, or refused wi
     authority: 'fuzz', external_write_policy: 'approval_required',
   });
   const file = join(root, 'contract.json');
+  // The unmutated contract reaches the task parser: it is not refused for its size or as unreadable.
+  writeFileSync(file, contract);
+  const seedRun = runCli(['task', 'start', '--objective', 'fuzz', '--contract', file, '--repo', repo]);
+  assert.doesNotMatch(seedRun.stderr, /larger than|not valid JSON|is not a JSON object/, 'the contract seed was refused before the parser');
   fuzzSpawns('task start contract file', contract, 0xE5, (input) => {
     writeFileSync(file, input);
     const r = runCli(['task', 'start', '--objective', 'fuzz', '--contract', file, '--repo', repo]);
