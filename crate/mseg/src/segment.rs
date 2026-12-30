@@ -904,6 +904,7 @@ pub fn read_live_texts_read_only(dir: &Path, name: &str) -> Result<Vec<ReadOnlyR
     } else {
         File::open(txt_path)?
     };
+    let text_len = text_file.metadata()?.len();
     let mut records = Vec::new();
     for index in 0..visible_slots as usize {
         let offset = SLOT_REGION_OFFSET + index * SLOT_SIZE;
@@ -913,11 +914,21 @@ pub fn read_live_texts_read_only(dir: &Path, name: &str) -> Result<Vec<ReadOnlyR
         if slot.is_tombstoned() || slot.is_superseded() || slot.text_len_lz4() == 0 {
             continue;
         }
-        let mut block = vec![0u8; slot.text_len_lz4() as usize];
         let ptr = moved
             .get(&(index as u32))
             .copied()
             .unwrap_or_else(|| slot.text_ptr());
+        // Bounded by the text file before anything is sized from the slot's length (F11): a
+        // damaged slot must not make this reader allocate what it claims.
+        let end = u64::from(ptr) + u64::from(slot.text_len_lz4());
+        if end > text_len {
+            return Err(MsegError::OutOfBounds {
+                start: ptr as usize,
+                end: end as usize,
+                len: text_len as usize,
+            });
+        }
+        let mut block = vec![0u8; slot.text_len_lz4() as usize];
         text_file.seek(SeekFrom::Start(u64::from(ptr)))?;
         text_file.read_exact(&mut block)?;
         let raw = read_text(

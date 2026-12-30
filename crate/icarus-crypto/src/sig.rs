@@ -171,6 +171,9 @@ pub fn verify(alg: Algorithm, public: &[u8], msg: &[u8], ctx: &[u8], signature: 
 }
 
 #[cfg(test)]
+mod f11_inputs;
+
+#[cfg(test)]
 mod fuzz_key_bytes {
     //! Seeded mutation fuzzing of `public_of` (F11). The 0.1.x key files are read with it, so
     //! their bytes are untrusted. A key is accepted exactly when it has the length of its format

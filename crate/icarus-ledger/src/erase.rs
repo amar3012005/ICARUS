@@ -214,6 +214,11 @@ fn append_log(dir: &Path, erasure: &Erasure) -> Result<PathBuf> {
         options.mode(0o600);
     }
     let mut file = options.open(&path)?;
+    // A line that was never finished (a write that stopped) must not take the new one with it:
+    // the new erasure goes on a line of its own (F11).
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        writeln!(file)?;
+    }
     writeln!(file, "{line}")?;
     file.sync_all()?;
     files::sync_dir(dir)?;
@@ -284,14 +289,20 @@ pub fn erasure_log(keys: &KeyLocation) -> Result<Vec<LogEntry>> {
             .decode(v["signature"].as_str().ok_or_else(damaged)?)
             .map_err(|_| damaged())?;
         let record = decode(&message).ok_or_else(damaged)?;
+        let key_id = v["keyId"].as_str().unwrap_or_default().to_string();
+        // The key id on the line is not signed. It counts only when it is the key the vault's
+        // erasure record of this tenant names, and the signature verifies under that key (F11).
+        let named = public
+            .erasure(&record.tenant)
+            .is_some_and(|e| e.key_id == key_id);
         out.push(LogEntry {
-            verified: public.verify_erasure(&record.tenant, &message, &signature),
+            verified: named && public.verify_erasure(&record.tenant, &message, &signature),
             tenant: record.tenant,
             at: record.at,
             epoch: record.epoch,
             store: hex(&record.store),
             head: hex(&record.head),
-            key_id: v["keyId"].as_str().unwrap_or_default().to_string(),
+            key_id,
         });
     }
     Ok(out)
@@ -437,6 +448,9 @@ fn write_plaintext(out: &Path, header: &Value, rows: &[Value]) -> Result<()> {
     }
     written
 }
+
+#[cfg(test)]
+mod f11_tests;
 
 #[cfg(test)]
 mod fuzz_erase_record {

@@ -133,6 +133,9 @@ pub fn open(
     }
 }
 
+#[cfg(test)]
+mod f11_key_file;
+
 /// Set up a new source and return its description with the key-encryption key.
 pub fn create(new: &NewSource, vault_id: &str, apart_from: &[PathBuf]) -> Result<(Source, Key)> {
     match new {

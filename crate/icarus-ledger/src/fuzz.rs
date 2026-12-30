@@ -21,6 +21,8 @@ use mseg::{Filter, MemoryInput};
 
 use crate::{anchor::Anchor, audit, backup, files, AnchorPlace, KeyLocation, Record, SignedShard};
 
+mod f11_wal;
+
 /// xorshift64*: the same mutations on every run.
 pub(crate) struct Rng(pub u64);
 

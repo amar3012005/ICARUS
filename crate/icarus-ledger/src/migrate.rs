@@ -654,6 +654,14 @@ fn remove_tree(path: &Path) -> Result<()> {
     }
 }
 
+/// A file name inside the store folder, spelled once: non-empty, with no empty, `.` or `..` part.
+fn canonical_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 /// A committed swap: the files of the new store and what they are.
 struct Pending {
     /// The id of the ledger the plain store had, or zeros.
@@ -719,9 +727,11 @@ impl Pending {
         for _ in 0..c.u32().ok_or_else(broken)? {
             let name = c.bytes().ok_or_else(broken)?;
             let name = String::from_utf8(name.to_vec()).map_err(|_| broken())?;
-            if !Path::new(&name)
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
+            // An empty name has no components at all, so it passes a check of components alone.
+            if !canonical_name(&name)
+                || !Path::new(&name)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
             {
                 return Err(broken());
             }
@@ -833,6 +843,9 @@ pub(crate) fn finish_interrupted(
     pending.finish(&dir, tenant, &anchor)?;
     Ok(true)
 }
+
+#[cfg(test)]
+mod f11_tests;
 
 #[cfg(test)]
 mod fuzz_signature_index {
