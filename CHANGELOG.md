@@ -6,7 +6,18 @@ Notable changes to mneme / the `.amr` format. Pre-1.0: pin a commit or a publish
 The **format is frozen** — the 202-byte slot in `SPEC.md` has not changed a field since the
 RFC, and a spec-lock test enforces it. Entries below are engine, binding and tooling.
 
-## Unreleased
+## 0.2.0 - prepared 2026-12-30, not yet published
+
+Security release for the store format. What it changes for a user:
+
+- Every record is signed (ML-DSA-65) over its whole content, the time and its place in the store, before it counts as saved. Signing cannot be switched off.
+- Every tenant file of a store is encrypted at rest (AES-256-GCM-SIV, keys derived with HKDF-SHA-384). Secret keys are kept wrapped by a key-encryption key (from a passphrase, the OS keychain or a key file), never in the clear.
+- Stores written by 0.1.x are read-only until `icarus migrate store --org <name>` runs. It re-signs the records whose old signature verifies, holds back the others, and keeps an encrypted backup. A held-back record is adopted only by hand (`--adopt`).
+- The audit log is hash-chained and signed; audit checkpoints use SLH-DSA. `icarus verify` reports tampering (exit 2) and, with a rollback anchor kept outside the store, a rolled back store (exit 3). Without an anchor, verify says "rollback not checked" and claims nothing about rollback.
+- `icarus erase --org <name>` erases a tenant by destroying its data key, and records the erasure in a signed log that holds no memory text.
+- `icarus server` accepts TLS 1.3 connections with the X25519MLKEM768 hybrid key exchange only, and refuses clients that offer classical key exchange alone. Certificates are still classical.
+
+What it does not do: no third-party audit, no FIPS certification, no protection against code running as the same user while a store is unlocked, and no encrypted search. See SECURITY.md for the full list of limits.
 
 ### Changed
 - Opening a store with the search graph enabled no longer waits for the graph. `enable_hnsw`
