@@ -22,6 +22,7 @@ const {
   hivemindIngestDir,
   richOrgStats,
   deleteOrgShard,
+  eraseOrgShard,
   verifySlot,
   verifyStore,
   setAuditSource,
@@ -81,6 +82,8 @@ async function executeMemoryOperation(operation, args = {}, cfg) {
     case 'migrate_store': return migrateStore(cfg, org, args.options || {});
     case 'rich_org_stats': return richOrgStats(org, cfg);
     case 'delete_org': return deleteOrgShard(cfg, org);
+    case 'erase_org': return eraseOrgShard(cfg, org);
+    case 'export_org': return require('./keys.js').exportStore(cfg, org, args.out, args.plaintext);
     case 'ingest': return ingestDir(args.dir, org, cfg);
     case 'ingest_hivemind': return hivemindIngestDir(args.dir, org, cfg, undefined, args.options || {});
     case 'recall': {

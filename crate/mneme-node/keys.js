@@ -155,6 +155,25 @@ function rewrap(cfg, { source, keyFile } = {}) {
   return { source: result, keyFile: file };
 }
 
+/** Erase a tenant with the open vault: its data key and signing secrets are destroyed, the signed
+ * erasure record goes to the erasure log beside the vault, and its store folder is removed. */
+function eraseStore(cfg, tenant) {
+  return withVault(cfg, (vault) => JSON.parse(native().eraseStore(cfg.dataRoot, tenant, cfg.dim, vault)));
+}
+
+/** Export a tenant's store to a new file: verified first, sealed under its key unless `plaintext`. */
+function exportStore(cfg, tenant, out, plaintext) {
+  return withVault(cfg, (vault) => JSON.parse(native().exportStore(cfg.dataRoot, tenant, cfg.dim, out, !!plaintext, vault)));
+}
+
+/** Put an export back as a new encrypted store folder `into/<tenant>`. Needs the same vault. */
+function restoreExport(cfg, backup, into) {
+  return withVault(cfg, (vault) => native().restoreBackup(backup, into, vault));
+}
+
+/** The erasure log beside the vault, each line verified against the tenant's own public key. */
+function erasureLog() { return JSON.parse(native().erasureLog()); }
+
 /** True when a passphrase vault has nowhere to get the passphrase from without a prompt. */
 function needsPassphrase() {
   return !process.env.ICARUS_PASSPHRASE && status()?.source === 'passphrase';
@@ -164,4 +183,5 @@ module.exports = {
   HOME, KEYS_DIR, KEY_SOURCES, allowPrompt, exists, init, status, unlock, forget,
   keychainSupported, recommendedSource, defaultKeyFile, requireSigner, signRecord,
   verifyRecord, verifyCheckpoint, rotate, rewrap, needsPassphrase, serveCallers, asCaller,
+  eraseStore, exportStore, restoreExport, erasureLog,
 };

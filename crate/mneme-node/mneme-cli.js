@@ -38,7 +38,7 @@ const warn = (text) => `${c.command('!')} ${text}`;
 // ("no value follows -> must be boolean") was tried and rejected: it would silently turn a
 // user mistyping `--k` with no value into `Number(true) === 1` instead of the intended
 // fallback default — a worse failure than the boolean-flag bug it would have fixed.
-const BOOLEAN_FLAGS = new Set(['pq', 'disable', 'yes', 'local', 'force', 'oauth-only', 'logout', 'no-mirror', 'keep-cloud', 'full', 'dry-run', 'check', 'acknowledge-dirty-current', 'codex-app-server', 'redact', 'remote', 'accept-revision', 'harness', 'global']);
+const BOOLEAN_FLAGS = new Set(['pq', 'disable', 'yes', 'local', 'force', 'oauth-only', 'logout', 'no-mirror', 'keep-cloud', 'full', 'dry-run', 'check', 'acknowledge-dirty-current', 'codex-app-server', 'redact', 'plaintext', 'remote', 'accept-revision', 'harness', 'global']);
 
 function parseFlags(args) {
   const out = { _: [] };
@@ -1473,6 +1473,18 @@ async function cmdAudit(flags, cfg) {
     if (!rows.length) console.log(c.dim(`org "${org}": no writes from number ${from} on.`));
     return;
   }
+  if (sub === 'erasures') {
+    // Not per org: the log sits beside the key vault and holds every erasure made here.
+    const rows = require('./keys.js').erasureLog();
+    if (!rows.length) return console.log(c.dim('no erasures recorded here.'));
+    for (const r of rows) {
+      const when = new Date(r.at * 1000).toISOString();
+      const check = r.verified ? 'signature verified' : 'NOT VERIFIED';
+      console.log(`${when}  erased "${c.path(r.tenant)}"  last write ${r.epoch}  store ${r.store.slice(0, 12)}  key ${r.keyId}  ${check}`);
+    }
+    if (rows.some((r) => !r.verified)) process.exitCode = 2;
+    return;
+  }
   if (sub === 'verify') {
     const r = await callOnDisk('audit_verify', { org }, cfg);
     if (r.legacy) return printLegacyChain(org, r.chain);
@@ -1485,7 +1497,52 @@ async function cmdAudit(flags, cfg) {
     else console.log(ok(r.audit ? 'the audit log is complete and matches the store.' : `org "${org}": no writes yet.`));
     return;
   }
-  throw new Error('usage: icarus audit <verify|log|checkpoint> --org <name>');
+  throw new Error('usage: icarus audit <verify|log|checkpoint> --org <name>, or icarus audit erasures');
+}
+
+/** `icarus erase --org <name>`: the erasure. The org's data key and signing secrets are destroyed,
+ * a signed erasure record (no memory text) is logged beside the key vault, and the store is
+ * removed. Needs the name typed, or given again with --confirm <name>; a piped answer is not
+ * enough. */
+async function cmdErase(flags, cfg) {
+  const org = flags.org;
+  if (!org) throw new Error('usage: icarus erase --org <name> [--confirm <name>]');
+  if (flags.confirm !== org) {
+    if (!process.stdin.isTTY) throw new Error(`erasing "${org}" needs --confirm ${org}: the name is typed, never piped`);
+    console.log(warn(`Erasing "${org}" destroys its key for good. Its memories cannot be read again, not even from backups made with that key.`));
+    const ask = makePrompter();
+    const typed = await ask(`Type "${org}" to erase it: `);
+    if (ask.close) ask.close();
+    if (typed !== org) throw new Error('not erased: the name did not match. Nothing was changed.');
+  }
+  const r = await callOnDisk('erase_org', { org }, cfg);
+  console.log(ok(`"${c.path(org)}" erased${r.resumed ? ' (an earlier run had started it; this run finished it)' : ''}.`));
+  console.log(`  erasure record: ${c.path(r.log)} (signed ${new Date(r.at * 1000).toISOString()}, last write ${r.epoch})`);
+  console.log(c.dim('  The key is destroyed. A copy of vault.json or a backup made before this still holds the key: see SECURITY.md.'));
+}
+
+/** `icarus export --org <name> --out <file> [--plaintext]` writes the store to a new file, after
+ * checking it. Sealed under the org's key unless --plaintext is given. `icarus export restore <file>
+ * --into <folder>` puts a sealed export back as an encrypted store folder. */
+async function cmdExport(flags, cfg) {
+  if (flags._[0] === 'restore') {
+    const backup = flags._[1];
+    if (!backup || !flags.into) throw new Error('usage: icarus export restore <file> --into <folder>');
+    const tenant = require('./keys.js').restoreExport(cfg, path.resolve(backup), path.resolve(flags.into));
+    console.log(ok(`restored the encrypted store "${tenant}" into ${c.path(path.join(path.resolve(flags.into), tenant))}`));
+    console.log(c.dim('  It stays encrypted under the same key. Point ICARUS_HOME data at that folder to use it.'));
+    return;
+  }
+  const org = flags.org;
+  const out = flags.out;
+  if (!org || !out) throw new Error('usage: icarus export --org <name> --out <file> [--plaintext]\n       icarus export restore <file> --into <folder>');
+  const plaintext = !!flags.plaintext;
+  const r = await callOnDisk('export_org', { org, out: path.resolve(out), plaintext }, cfg);
+  if (r.plaintext) {
+    console.log(warn(`PLAINTEXT export: ${r.verified} memories of "${org}", their text readable, written to ${c.path(r.path)} (mode 0600). Anyone who reads that file reads the memories.`));
+  } else {
+    console.log(ok(`sealed export of "${org}": ${r.verified} memories verified and written to ${c.path(r.path)} (${r.bytes} bytes). Encrypted under the org's key; it holds no readable text.`));
+  }
 }
 
 /** The hash chain 0.1.x kept, for a store that is not migrated yet. */
@@ -1836,6 +1893,8 @@ async function main() {
         break;
       }
       case 'prune': await cmdPrune(flags, cfg); break;
+      case 'erase': await cmdErase(flags, cfg); break;
+      case 'export': await cmdExport(flags, cfg); break;
       case 'hook': {
         const sub = flags._[0];
         if (sub === 'session-end') await cmdHookSessionEnd(flags, cfg);
@@ -2100,6 +2159,18 @@ async function main() {
                                         give to verify --anchor
   icarus anchor accept --org <name>     after restoring a backup on purpose: accept the store as
                                         it is. The audit log records the decision.
+  icarus export --org <name> --out <file> [--plaintext]
+                                        verify the store, then write it to a new file (mode 0600).
+                                        Sealed under the org's key unless --plaintext is given,
+                                        which writes each memory's text as readable JSON lines.
+  icarus export restore <file> --into <folder>
+                                        put a sealed export back as an encrypted store folder
+  icarus erase --org <name> [--confirm <name>]
+                                        erase an org for good: destroys its key, logs a signed
+                                        erasure record (no memory text), removes its store. The
+                                        name is typed, or given with --confirm. Stop running icarus
+                                        processes that use the org first.
+  icarus audit erasures                 every erasure made here: time, store, key, signature check
 
   --pq recall (icarus recall --pq): an alternative to the default HNSW recall, not a universal
   upgrade — measured on real data, it builds much faster always, and queries FASTER than HNSW

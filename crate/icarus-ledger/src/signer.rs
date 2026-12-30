@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use icarus_crypto::sig::Algorithm;
-use icarus_crypto::vault::{self, Credentials, Signed, Vault};
+use icarus_crypto::vault::{self, Credentials, Erasure, Signed, Vault};
 use zeroize::Zeroizing;
 
 use crate::anchor::AnchorPlace;
@@ -21,6 +21,15 @@ pub trait RecordSigner {
     /// The key `tenant`'s store is encrypted with. `create` makes the tenant's keys if there
     /// are none, which only a new store may ask for; otherwise their absence is a wrong key.
     fn data_key(&mut self, tenant: &str, create: bool) -> Result<Zeroizing<Vec<u8>>>;
+    /// Erase `tenant`: sign `msg` as its erasure record, then destroy its keys. Signers that
+    /// cannot do it refuse.
+    fn erase(&mut self, _tenant: &str, _msg: &[u8]) -> Result<Erasure> {
+        Err(Error::Io("this signer cannot erase a tenant".into()))
+    }
+    /// The erasure record of `tenant`, if it was erased.
+    fn erasure(&mut self, _tenant: &str) -> Result<Option<Erasure>> {
+        Err(Error::Io("this signer cannot read erasure records".into()))
+    }
 }
 
 fn no_key(tenant: &str) -> Error {
@@ -48,6 +57,12 @@ impl RecordSigner for Vault {
         }
         self.existing_data_key(tenant)?
             .ok_or_else(|| no_key(tenant))
+    }
+    fn erase(&mut self, tenant: &str, msg: &[u8]) -> Result<Erasure> {
+        Ok(Vault::erase_tenant(self, tenant, msg)?)
+    }
+    fn erasure(&mut self, tenant: &str) -> Result<Option<Erasure>> {
+        Ok(Vault::erasure_of(self, tenant)?)
     }
 }
 
@@ -81,6 +96,18 @@ impl RecordSigner for Arc<Mutex<Vault>> {
             .lock()
             .map_err(|_| Error::Io("the vault is unusable".into()))?;
         RecordSigner::data_key(&mut *vault, tenant, create)
+    }
+    fn erase(&mut self, tenant: &str, msg: &[u8]) -> Result<Erasure> {
+        let mut vault = self
+            .lock()
+            .map_err(|_| Error::Io("the vault is unusable".into()))?;
+        RecordSigner::erase(&mut *vault, tenant, msg)
+    }
+    fn erasure(&mut self, tenant: &str) -> Result<Option<Erasure>> {
+        let mut vault = self
+            .lock()
+            .map_err(|_| Error::Io("the vault is unusable".into()))?;
+        RecordSigner::erasure(&mut *vault, tenant)
     }
 }
 
@@ -161,5 +188,11 @@ impl RecordSigner for EnvSigner {
         }
         self.with(|v| v.existing_data_key(tenant))?
             .ok_or_else(|| no_key(tenant))
+    }
+    fn erase(&mut self, tenant: &str, msg: &[u8]) -> Result<Erasure> {
+        self.with(|v| v.erase_tenant(tenant, msg))
+    }
+    fn erasure(&mut self, tenant: &str) -> Result<Option<Erasure>> {
+        self.with(|v| v.erasure_of(tenant))
     }
 }

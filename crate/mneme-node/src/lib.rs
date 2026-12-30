@@ -1034,6 +1034,98 @@ pub fn restore_backup(
     icarus_ledger::restore_backup(signer.as_mut(), &PathBuf::from(backup), &into).map_err(reason)
 }
 
+/// Erase `tenant` with the opened vault: its data key and signing secrets are destroyed, the
+/// signed erasure record goes to the erasure log beside the vault, and the store's folder is
+/// removed. Refused while another process holds the store open. Returns JSON:
+/// `{tenant, resumed, folderRemoved, log, epoch, store, head, at}`.
+#[napi]
+pub fn erase_store(
+    data_root: String,
+    tenant: String,
+    dim: u32,
+    vault: &vault::KeyVault,
+) -> Result<String> {
+    let keys = KeyLocation::from_env().map_err(reason)?;
+    let mut signer = vault.shared();
+    let done = icarus_ledger::erase_tenant(
+        &PathBuf::from(data_root),
+        &tenant,
+        dim as usize,
+        &keys,
+        &mut signer,
+    )
+    .map_err(reason)?;
+    Ok(serde_json::json!({
+        "tenant": done.record.tenant,
+        "resumed": done.resumed,
+        "folderRemoved": done.folder_removed,
+        "log": done.log.display().to_string(),
+        "epoch": done.record.epoch,
+        "store": icarus_ledger::anchor_hex(&done.record.store),
+        "head": icarus_ledger::anchor_hex(&done.record.head),
+        "at": done.record.at,
+    })
+    .to_string())
+}
+
+/// Export the store of `tenant` to the new file `out`: verified first, refused when it does not
+/// verify. Sealed under the tenant's key unless `plaintext` is set. Returns JSON:
+/// `{path, plaintext, verified, bytes}`.
+#[napi]
+pub fn export_store(
+    data_root: String,
+    tenant: String,
+    dim: u32,
+    out: String,
+    plaintext: bool,
+    vault: &vault::KeyVault,
+) -> Result<String> {
+    let keys = KeyLocation::from_env().map_err(reason)?;
+    let mut signer = vault.shared();
+    let done = icarus_ledger::export_tenant(
+        &PathBuf::from(data_root),
+        &tenant,
+        dim as usize,
+        &keys,
+        &mut signer,
+        &PathBuf::from(out),
+        plaintext,
+    )
+    .map_err(reason)?;
+    Ok(serde_json::json!({
+        "path": done.path.display().to_string(),
+        "plaintext": done.plaintext,
+        "verified": done.verified,
+        "bytes": done.bytes,
+    })
+    .to_string())
+}
+
+/// The erasure log beside the vault, each line verified against the tenant's public key.
+/// Returns a JSON array of `{tenant, at, epoch, store, head, keyId, verified}`.
+#[napi]
+pub fn erasure_log() -> Result<String> {
+    let keys = KeyLocation::from_env().map_err(reason)?;
+    let entries = icarus_ledger::erasure_log(&keys).map_err(reason)?;
+    Ok(serde_json::Value::Array(
+        entries
+            .into_iter()
+            .map(|e| {
+                serde_json::json!({
+                    "tenant": e.tenant,
+                    "at": e.at,
+                    "epoch": e.epoch,
+                    "store": e.store,
+                    "head": e.head,
+                    "keyId": e.key_id,
+                    "verified": e.verified,
+                })
+            })
+            .collect(),
+    )
+    .to_string())
+}
+
 /// A per-org mneme store (wraps one `.amr` shard). Every write is signed before it is
 /// committed; there is no way to write through this class without the tenant's signing key.
 ///

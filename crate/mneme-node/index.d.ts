@@ -278,6 +278,24 @@ export declare function auditSources(): Array<string>
  * its tenant. The vault must be the one the backup was made with.
  */
 export declare function restoreBackup(backup: string, into: string, vault?: KeyVault | undefined | null): string
+/**
+ * Erase `tenant` with the opened vault: its data key and signing secrets are destroyed, the
+ * signed erasure record goes to the erasure log beside the vault, and the store's folder is
+ * removed. Refused while another process holds the store open. Returns JSON:
+ * `{tenant, resumed, folderRemoved, log, epoch, store, head, at}`.
+ */
+export declare function eraseStore(dataRoot: string, tenant: string, dim: number, vault: KeyVault): string
+/**
+ * Export the store of `tenant` to the new file `out`: verified first, refused when it does not
+ * verify. Sealed under the tenant's key unless `plaintext` is set. Returns JSON:
+ * `{path, plaintext, verified, bytes}`.
+ */
+export declare function exportStore(dataRoot: string, tenant: string, dim: number, out: string, plaintext: boolean, vault: KeyVault): string
+/**
+ * The erasure log beside the vault, each line verified against the tenant's public key.
+ * Returns a JSON array of `{tenant, at, epoch, store, head, keyId, verified}`.
+ */
+export declare function erasureLog(): string
 /** An opened vault. Signs; never gives out a key. */
 export declare class KeyVault {
   /**

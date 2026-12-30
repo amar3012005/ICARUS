@@ -447,24 +447,30 @@ function initRepoShard(repo, orgName, dim = 1024) {
   return { dataRoot, org: orgName };
 }
 
-/** Permanently delete an org's entire shard directory (/delete). Refuses if a genuinely
- * different, live icarus process holds the shard open — reuses openStore()'s own retry-then-
- * throw lock detection so this gets the exact same "find it / kill it / wait" guidance /ingest
- * already gives on a real lock conflict, instead of a second, differently-worded message for the
- * same underlying situation. Evicts this process's own cached handle for the org afterward (see
- * _storeCache's own doc comment on why a handle is cached per org per process) so a later command
- * in the SAME session doesn't reuse a handle pointing at files that no longer exist. */
+/** Permanently delete an org (/delete). It is an erasure now: no folder is removed without a
+ * signed erasure record. See eraseOrgShard. */
 function deleteOrgShard(cfg, org) {
-  const dir = path.join(cfg.dataRoot, org);
-  if (!fs.existsSync(dir)) throw new Error(`org "${org}" has no shard at ${dir} — nothing to delete`);
-  // Throws with the standard "shard is still locked" guidance if a DIFFERENT live process holds
-  // it; if it's this same process (already cached) or nothing else has it open, this returns
-  // normally and we're clear to delete.
-  openStore(cfg, org);
+  return eraseOrgShard(cfg, org);
+}
+
+/** Erase an org (`icarus erase`, /delete): its data key and signing secrets are destroyed in the
+ * key vault, the signed erasure record (no memory text) is appended to the erasure log beside the
+ * vault, and its store folder is removed. Needs the key vault: without one nothing can be signed.
+ * Refused while a process holds the store open, this one included: a handle opened earlier in
+ * this process keeps its lock until it is dropped, so erase from a new command. */
+function eraseOrgShard(cfg, org) {
+  if (!keys.exists()) {
+    throw new Error(`org "${org}" cannot be erased: there is no key vault, so no signed record can be made. Run: icarus init`);
+  }
   _storeCache.delete(`${cfg.dataRoot}::${org}`);
-  fs.rmSync(dir, { recursive: true, force: true });
-  // Deleted on purpose: an org made again under this name must not count as a rollback.
-  require('./native.js').forgetAnchor(cfg.dataRoot, org);
+  try {
+    return keys.eraseStore(cfg, org);
+  } catch (e) {
+    if (/locked by another process/i.test(e.message || '')) {
+      throw new Error(`org "${org}" is open in a running icarus process: stop it (or run the erase in a new command), then erase again. Nothing was erased.`);
+    }
+    throw e;
+  }
 }
 
 function loadCfg() {
@@ -2608,6 +2614,6 @@ module.exports = {
   purgeHivemindDocument,
   REL_TYPE, REL_NAME, REL_WORD_TO_TYPE, saveStructuredMemory, getStructuredMemory, listStructuredMemories,
   updateStructuredMemory, deleteStructuredMemory, traverseStructuredGraph, recallByTags,
-  richOrgStats, findRepoIcarusDataRoot, repoOrgName, harnessSafeGitignore, initRepoShard, listOrgsWithMeta, deleteOrgShard,
+  richOrgStats, findRepoIcarusDataRoot, repoOrgName, harnessSafeGitignore, initRepoShard, listOrgsWithMeta, deleteOrgShard, eraseOrgShard,
   globalDataRoot, userOrgName, gitRepoRoot, ensureWorkingTreeShard, backupMemoryShards, cfgForMemoryScope,
 };

@@ -16,6 +16,7 @@
 pub mod anchor;
 pub mod audit;
 mod backup;
+mod erase;
 mod error;
 mod fault;
 mod files;
@@ -38,9 +39,14 @@ use mseg::{Filter, Form, Hit, MemoryInput, Segment, Shard, SlotImage, MAX_LAYER,
 use mseg_format::{EDGE_NONE, EDGE_UPDATES, SENTINEL_U32};
 use zeroize::Zeroizing;
 
+pub use anchor::hex as anchor_hex;
 use anchor::Unread;
 pub use anchor::{Anchor, AnchorPlace, AnchorStatus};
 pub use backup::restore_backup;
+pub use erase::{
+    encode as encode_erasure, erase_tenant, erasure_log, export_tenant, Erased, Exported, LogEntry,
+    Record as ErasureRecord, LOG as ERASURE_LOG,
+};
 pub use error::{Error, Result};
 pub use manifest::{forget_anchor, AuditReport};
 pub use message::{content_hashes, edges_hash, text_hash, vector_hash, Record, TAG};
@@ -360,6 +366,12 @@ impl SignedShard {
 
     pub fn tenant(&self) -> &str {
         self.shard.org_id()
+    }
+
+    /// The store's id, the number of its last write and the head of its audit chain: what an
+    /// erasure record says about the store.
+    pub(crate) fn erasure_position(&self) -> ([u8; 16], u64, [u8; 48]) {
+        (self.store, self.epoch, self.head)
     }
 
     fn dir(&self) -> &Path {
