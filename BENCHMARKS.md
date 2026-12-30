@@ -76,6 +76,8 @@ regression and reverted it" is the kind of thing benchmark claims should survive
 
 ## F11: what signing and encryption cost, and how the parsers behave
 
+> Partly superseded: the results and the crash list below are the first F11 run at `c464d20`. The section "F11 re-run after the fixes" at the end of this file is current where the two differ.
+
 Reproduce the timings with `bash bench/run_f11.sh` (prints the machine first, then one JSON line,
 and writes it to `bench/f11-result.json`). The fuzzers run as ordinary tests:
 `cargo test --release -p icarus-ledger --lib fuzz_`, `-p mseg --test fuzz_shard_files`,
@@ -219,3 +221,65 @@ the store-level pass, `mneme-probe` and the Harness files. These are named in th
   length field that asks for a huge buffer would show up as a hang or a crash, and none was seen.
 - Crafted `.mnsw` graphs (residual, above) and any parser not in the table.
 - `cargo-fuzz`: no nightly toolchain is in the build toolchain, so the fuzzers are seeded mutation tests.
+
+## F11 re-run after the fixes
+
+Machine: Apple M5 Max Mac (`#amars-macbook-pro-3`), Darwin 27.0.0 arm64, rustc 1.100.1, Node v24.22.1. The machine line printed by `run_f11.sh` reads `commit: c464d20` because the fix commits were made after the runs; the tree measured is `90aa4ef`. macOS has no `/proc/loadavg`, so load is not recorded. Other work ran on the same Mac during the runs; this clone had no other build.
+
+Commits: `be21e34` (saved index holds vectors and rebuilds the graph), `11a7914` (backup and probe fuzz), `0dde873` (server limiter, server parser fuzz, 404 test, macOS server tests), `90aa4ef` (clippy: `is_multiple_of` in `mseg/src/pq.rs`).
+
+### What changed and what the tests showed
+
+- **Saved index (`.mnsw`), the SIGSEGV.** The file now holds the slot vectors (one entry per slot: id and f32 values) in a `MNSWIDX2` frame with an entry count and a SHA-384 of the body. `load_from_buffer` checks the frame, every whole entry, finite values and that each slot appears once, then rebuilds the graph with `add`. usearch never reads bytes from a file. `fuzz_mnsw_usearch_payload` is no longer ignored: `[fuzz] mnsw payload behind a correct frame: 20000 iterations, 5828 accepted`, no panic, no hang. A file in the old `MNSWIDX1` format is refused.
+- **Encrypted backup.** `fuzz_encrypted_backup_file`, 20,000 seeded mutations: `[fuzz] encrypted backup: 20000 iterations, 607 accepted, no panic, no hang`. The test asserts that every accepted mutation is byte-identical to the backup that was made; no changed byte was accepted.
+- **Probe segment reader (`mneme-probe`).** `fuzz_probe_segment_reader`, 20,000 seeded mutations: `[fuzz] probe segment reader: 20000 iterations, 6141 accepted, no panic, no hang`.
+- **Server request and token parsing.** Seeded fuzz in `tests/unit/server-parsers-fuzz.test.mjs`, unit run:
+  - `[fuzz] server anchor body: 20000 iterations, 3230 accepted, 16770 refused, no fault`
+  - `[fuzz] server request body: 20000 iterations, 3456 accepted, 16544 refused, no fault`
+  - `[fuzz] server bearer token: 20000 iterations, 886 accepted, 19114 refused, no fault`
+  - `[fuzz] server token file: 3000 iterations, 189 accepted, 2811 refused, no fault`
+  No parser fault was found, so nothing needed fixing in these four.
+- **Refused tokens (`crate/mneme-node/server.js`).** Ten refused tokens from an address no longer lock out `/health` or a valid token from that address. The eleventh refused token gets `429` with `Retry-After: 60`. The test `bad requests are refused, and repeated refused tokens are rate limited` now asserts `/health` 200, a valid `audit-verify` 200 and a valid `verify-memory` 200 after the lock point. Replaces the old assertion that a valid token was refused in that state.
+- **Slot past the end.** `a slot past the end of the store answers 404`: slot 999 and slot 0xffffffff answer `404 slot_not_found`; slot 1 still answers 200. This test is new.
+- **macOS.** The engine server tests no longer bind `127.0.0.2`, `127.0.0.3` or `127.0.0.9`. Each test that counts refused tokens starts a server of its own, so the counts do not depend on other loopback addresses.
+
+### Test and check output
+
+- `cargo test --workspace --release` (before the final formatting and `pq.rs` commits): `259 passed, 0 failed, 1 ignored` (the replay helper `replay_saved_index`). The final run on `90aa4ef` (`WS_EXIT 0`): `260 passed, 0 failed, 1 ignored`, the ignored one being the replay helper.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0 (clean on rustc 1.100.1). It had flagged `mseg/src/pq.rs:20`, unchanged baseline code, before the one-line `is_multiple_of` change.
+- `cargo fmt --all -- --check`: exit 0.
+- `npm run build` (napi, release): exit 0.
+- `npm test`: `ℹ tests 187`, `ℹ pass 187`, `ℹ fail 0`.
+- `npm run test:engine`: `ℹ tests 28`, `ℹ pass 28`, `ℹ fail 0`.
+- `npm run test:smoke`: `ℹ tests 18`, `ℹ pass 18`, `ℹ fail 0`.
+
+### Benchmark (`bash bench/run_f11.sh`, two runs)
+
+| SPEC target | Run 1 | Run 2 | Verdict |
+|---|---:|---:|---|
+| insert p95 with signing and encryption <= 15 ms | 8.143 ms | 8.135 ms | met in both |
+| recall p50 <= 1.20 x plain | 1.0514 | 1.0004 | met in both |
+| open <= 2 s, excluding passphrase derivation | 99.5 ms | 99.2 ms | met, but the open does not load the graph (below) |
+
+Raw lines:
+
+```
+{"records":10000,"dim":1024,"queries":200,"rounds":3,"top_k":10,"plain":{"insert_ms_p50":0.005,"insert_ms_p95":0.009,"insert_ms_max":3.036,"recall_ms_p50":6.9575,"recall_ms_p95":7.5125,"recall_samples":600,"open_ms_p50":0.1,"open_samples":3},"signed_encrypted":{"insert_ms_p50":6.822,"insert_ms_p95":8.143,"insert_ms_max":255.699,"recall_ms_p50":7.3148,"recall_ms_p95":7.4773,"recall_samples":600,"open_ms_p50":99.5,"open_samples":3},"signed_encrypted_verify_all_ok":true,"passphrase_derivation_ms":100.6,"passphrase_store_open_ms_p50":92.6,"recall_p50_ratio":1.0514,"insert_p95_ms":8.143}
+{"records":10000,"dim":1024,"queries":200,"rounds":3,"top_k":10,"plain":{"insert_ms_p50":0.005,"insert_ms_p95":0.009,"insert_ms_max":2.697,"recall_ms_p50":7.3203,"recall_ms_p95":7.5682,"recall_samples":600,"open_ms_p50":0.2,"open_samples":3},"signed_encrypted":{"insert_ms_p50":6.747,"insert_ms_p95":8.135,"insert_ms_max":255.419,"recall_ms_p50":7.3230,"recall_ms_p95":7.6081,"recall_samples":600,"open_ms_p50":99.2,"open_samples":3},"signed_encrypted_verify_all_ok":true,"passphrase_derivation_ms":104.6,"passphrase_store_open_ms_p50":92.8,"recall_p50_ratio":1.0004,"insert_p95_ms":8.135}
+[f11] components: {"ml_dsa_sign_ms_p50":0.515,"ml_dsa_verify_ms_p50":0.097,"fdatasync_ms_p50":3.859,"fdatasync_ms_p95":4.225}
+[f11] signed inserts over 30 ms (index:ms): 155 (run 1), 157 (run 2)
+```
+
+The slow inserts are the checkpoints (records 1024, 2048, and so on, at 249 to 255 ms); the p95 is set by the fsync-bound commits. A loaded run was not repeated, so the 62.46 ms loaded miss of the first run is not re-measured here.
+
+### Cost of the new loader (not in the benchmark above)
+
+The benchmark's reopen calls `SignedShard::open` and does not call `enable_hnsw`, so its open time does not include the graph. A temporary timing test (not committed) on 10,000 vectors of 1024 dimensions measured: graph build 15.3 s, `save_to_buffer` 40.6 ms (41 MB), `load_from_buffer` (validate and rebuild the graph) 14.4 s. A store whose graph is enabled therefore pays about 14 s on this machine at this size. The spec target "open at most 2 s" is met only for the store open, not for the open with its graph. This is the price of not handing file bytes to usearch; it is open work, see SECURITY.md.
+
+### Still not proven or not done
+
+- Real embeddings, the real bge-m3 corpus and the recall quality of the signed path: the vectors are synthetic.
+- Linux x64 and Windows timings after the change; only this Mac was measured.
+- Graph load on open: about 14 s at 10,000 x 1024 (above). Options not taken: parallel rebuild (changes the graph shape and the latency, as recorded in this file for parallel build), a smaller `efc` (costs recall), or a verified usearch format (none exists).
+- Fuzzing of the Harness files (`icarus-harness`), and of the `.edg` and `.vec` files of an encrypted store beyond the store-level pass: not done in this pass.
+- The replay helper `replay_saved_index` stays ignored; it is a debugging aid.

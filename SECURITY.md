@@ -110,7 +110,10 @@ once the migrated store has been checked with `icarus verify`. The signing rules
 - **Signed is not true.** A signature proves who wrote a record and that it did not change, not
   that what it says is correct.
 - **The search data is derived and not signed**: the graph index, the codebook and the compressed
-  codes in each slot. Without the data key they cannot be changed unnoticed. A process that holds
+  codes in each slot. A saved `.mnsw` index holds the slot vectors, not the graph: on load every entry is
+  checked and the graph is rebuilt, so a damaged or crafted file is refused and usearch never reads its
+  bytes (F11). Loading rebuilds the graph, which costs about 14 s at 10,000 records of 1024 dimensions on
+  the F11 Mac; a `.mnsw` written before this change (magic `MNSWIDX1`) is refused. Without the data key they cannot be changed unnoticed. A process that holds
   it can change which records a search returns or their order, not what a returned record says.
 - **A running process keeps the files it opened.** Before restoring a backup under a running
   daemon, stop it (`icarus daemon stop`).
@@ -251,8 +254,9 @@ quantum computer, the certificate only says who answers today.
   `icarus server token revoke <id>` takes effect at the next request. **Putting back an older copy
   of the token file brings a revoked token back:** protect the server's folder like the keys.
 - **Limits:** 10 refused tokens a minute per address, 240 requests per address and 60 per token.
-  They are held in memory and start again with the server. Behind a proxy every caller shares one
-  address.
+  Once an address has had ten tokens refused, its further refused tokens get `429` for the rest of the
+  minute; its `/health` check and its valid tokens are still answered (F11). They are held in memory and
+  start again with the server. Behind a proxy every caller shares one address.
 - **The server is not the only lock on the door.** It listens on this machine only unless you pass
   `--host`. Before you open it to the internet, put a firewall in front of it.
 - **A check stops the local daemon** (it starts again at the next use), as `icarus verify` does,
