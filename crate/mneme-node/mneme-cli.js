@@ -142,6 +142,45 @@ function normalizeClaudeHookPath(repo, rawPath) {
   return relative.split(path.sep).join('/');
 }
 
+// A JSON file or stdin the CLI reads (a task contract, a checkpoint, a hook payload) is capped at 4 MiB:
+// a larger one is refused before it is read into memory.
+const JSON_INPUT_MAX = 4 * 1024 * 1024;
+
+/** Stdin read up to JSON_INPUT_MAX bytes; a longer stream is refused. */
+function readStdinBounded() {
+  const chunks = [];
+  const chunk = Buffer.alloc(64 * 1024);
+  let size = 0;
+  for (;;) {
+    let read;
+    try {
+      read = fs.readSync(0, chunk, 0, chunk.length, null);
+    } catch (error) {
+      if (error.code === 'EAGAIN') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); continue; }
+      if (error.code === 'EOF') break;
+      throw error;
+    }
+    if (read === 0) break;
+    size += read;
+    if (size > JSON_INPUT_MAX) throw new Error(`stdin is larger than ${JSON_INPUT_MAX} bytes`);
+    chunks.push(Buffer.from(chunk.subarray(0, read)));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+/** A JSON object read from a file of at most JSON_INPUT_MAX bytes; anything else throws with its reason. */
+function readJsonFile(file, label) {
+  if (fs.statSync(file).size > JSON_INPUT_MAX) throw new Error(`${label} is larger than ${JSON_INPUT_MAX} bytes`);
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+/** The JSON object of a hook payload: anything else (null, a number, an array) is refused. */
+function parseHookPayload(text) {
+  const value = JSON.parse(text);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('hook payload must be a JSON object');
+  return value;
+}
+
 async function cmdHarness(flags, cfg) {
   const subcommand = flags._[0];
   if (subcommand === 'hook') {
@@ -149,7 +188,7 @@ async function cmdHarness(flags, cfg) {
     const event = flags.event;
     if (!taskId || !['pre-tool', 'post-tool', 'stop'].includes(event)) throw new Error('usage: icarus harness hook --task <TASK-ID> --event <pre-tool|post-tool|stop> [--repo <dir>]');
     let input;
-    try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch (error) {
+    try { input = parseHookPayload(readStdinBounded()); } catch (error) {
       console.error(`ICARUS hook error: invalid Claude hook JSON (${error.message})`);
       process.exitCode = event === 'pre-tool' ? 2 : 1;
       return;
@@ -345,7 +384,7 @@ function cmdTask(flags) {
     const objective = flags.objective || taskId;
     if (!objective || !flags.contract) throw new Error('usage: icarus task start --objective <text> --contract <contract.json> [--worktree <path> --branch <name>] [--repo <dir>]');
     let contract;
-    try { contract = JSON.parse(fs.readFileSync(flags.contract, 'utf8')); } catch (error) { throw new Error(`cannot read task contract ${flags.contract}: ${error.message}`); }
+    try { contract = readJsonFile(flags.contract, 'task contract'); } catch (error) { throw new Error(`cannot read task contract ${flags.contract}: ${error.message}`); }
     const task = harness.startTask(repo, { objective, contract, worktree: flags.worktree, branch: flags.branch });
     console.log(ok(`started ${c.path(task.task_id)} · ${task.status} · contract v${task.contract_version}${task.workspace ? ` · ${task.workspace.worktree_id}` : ''}`));
     return;
@@ -439,7 +478,7 @@ function cmdTask(flags) {
   if (subcommand === 'amend') {
     if (!flags.contract || !flags.reason) throw new Error('usage: icarus task amend <TASK-ID> --contract <contract.json> --reason <text> [--approval <id>] [--repo <dir>]');
     let contract;
-    try { contract = JSON.parse(fs.readFileSync(flags.contract, 'utf8')); } catch (error) { throw new Error(`cannot read task contract ${flags.contract}: ${error.message}`); }
+    try { contract = readJsonFile(flags.contract, 'task contract'); } catch (error) { throw new Error(`cannot read task contract ${flags.contract}: ${error.message}`); }
     const task = harness.amendTaskContract(repo, resolvedTaskId, contract, flags.reason, flags.approval);
     console.log(ok(`${c.path(task.task_id)} contract amended to v${task.contract_version}`));
     return;
@@ -448,7 +487,7 @@ function cmdTask(flags) {
     if (!flags.phase) throw new Error('usage: icarus task checkpoint <TASK-ID> --phase <name> [--input <json-file>] [--repo <dir>]');
     let input = {};
     if (flags.input) {
-      try { input = JSON.parse(fs.readFileSync(flags.input, 'utf8')); } catch (error) { throw new Error(`cannot read checkpoint input ${flags.input}: ${error.message}`); }
+      try { input = readJsonFile(flags.input, 'checkpoint input'); } catch (error) { throw new Error(`cannot read checkpoint input ${flags.input}: ${error.message}`); }
     }
     const checkpoint = harness.checkpointTask(repo, resolvedTaskId, flags.phase, input);
     console.log(ok(`checkpoint ${checkpoint.sequence} · ${checkpoint.phase} · ${checkpoint.git_sha || 'no git HEAD'}`));
@@ -1679,11 +1718,11 @@ async function waitForStableFile(p, attempts = 6, intervalMs = 500) {
   return fs.existsSync(p);
 }
 async function cmdHookSessionEnd(_flags, cfg) {
-  let payload = '';
-  try { payload = fs.readFileSync(0, 'utf8'); } catch (_) { /* no stdin — nothing to do */ }
   let hookData;
-  try { hookData = JSON.parse(payload); } catch (_) { console.error('icarus hook session-end: no valid JSON on stdin, skipping.'); return; }
-  const { transcript_path: transcriptPath, cwd } = hookData;
+  try { hookData = parseHookPayload(readStdinBounded()); } catch (_) { console.error('icarus hook session-end: no valid JSON on stdin, skipping.'); return; }
+  // Both are paths or names from the payload: anything that is not a string is ignored, never passed on.
+  const transcriptPath = typeof hookData.transcript_path === 'string' ? hookData.transcript_path : '';
+  const cwd = typeof hookData.cwd === 'string' ? hookData.cwd : '';
   if (!transcriptPath) { console.error('icarus hook session-end: no transcript_path in hook payload, skipping.'); return; }
   if (!llmConfigured(cfg)) return; // silent — this only fires automatically; no key configured means nothing to do, not an error
   await waitForStableFile(transcriptPath);

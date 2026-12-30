@@ -38,6 +38,18 @@ fn harness_json(value: serde_json::Value) -> Result<String> {
     serde_json::to_string(&value).map_err(|error| Error::from_reason(error.to_string()))
 }
 
+/// Largest JSON document a native harness binding parses: a bigger one is refused before any parse.
+const MAX_JSON_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
+fn check_json_input(json: &str, what: &str) -> Result<()> {
+    if json.len() > MAX_JSON_INPUT_BYTES {
+        return Err(Error::from_reason(format!(
+            "{what} is larger than {MAX_JSON_INPUT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Rust-backed ICARUS Harness bridge. The JavaScript CLI/TUI layer transports these values but
 /// never owns the persistent policy, task, lock, or event semantics.
 #[napi]
@@ -145,6 +157,7 @@ pub fn harness_start_task(
     workspace_path: Option<String>,
     expected_branch: Option<String>,
 ) -> Result<String> {
+    check_json_input(&contract_json, "task contract JSON")?;
     let contract = serde_json::from_str(&contract_json)
         .map_err(|error| Error::from_reason(format!("invalid task contract JSON: {error}")))?;
     let task = harness::start_task_in_worktree(
@@ -254,6 +267,7 @@ pub fn harness_reconcile_run(repo_root: String, task_id: String) -> Result<Strin
 
 #[napi]
 pub fn harness_validate_agent_arguments(agent: String, arguments_json: String) -> Result<()> {
+    check_json_input(&arguments_json, "agent argument list")?;
     let arguments: Vec<String> = serde_json::from_str(&arguments_json)
         .map_err(|error| Error::from_reason(format!("invalid agent argument list: {error}")))?;
     harness::validate_agent_arguments(&agent, &arguments)
@@ -322,6 +336,7 @@ pub fn harness_install_authority_snapshot(
     repo_root: String,
     snapshot_json: String,
 ) -> Result<String> {
+    check_json_input(&snapshot_json, "authority snapshot JSON")?;
     let snapshot =
         harness::install_authority_snapshot(std::path::Path::new(&repo_root), &snapshot_json)
             .map_err(|error| Error::from_reason(error.to_string()))?;
@@ -336,6 +351,7 @@ pub fn harness_install_authority_snapshot_with_replacement(
     snapshot_json: String,
     accept_replacement: bool,
 ) -> Result<String> {
+    check_json_input(&snapshot_json, "authority snapshot JSON")?;
     let snapshot = harness::install_authority_snapshot_with_replacement(
         std::path::Path::new(&repo_root),
         &snapshot_json,
@@ -364,6 +380,7 @@ pub fn harness_build_authority_sync_request(
     task_id: String,
     scope_json: String,
 ) -> Result<String> {
+    check_json_input(&scope_json, "authority scope JSON")?;
     let scope: harness::AuthorityScope = serde_json::from_str(&scope_json)
         .map_err(|error| Error::from_reason(format!("invalid authority scope JSON: {error}")))?;
     let request =
@@ -376,6 +393,7 @@ pub fn harness_build_authority_sync_request(
 
 #[napi]
 pub fn harness_propose_skill(repo_root: String, skill_json: String) -> Result<String> {
+    check_json_input(&skill_json, "harness skill JSON")?;
     let skill = serde_json::from_str(&skill_json)
         .map_err(|error| Error::from_reason(format!("invalid harness skill JSON: {error}")))?;
     let result = harness::propose_skill(std::path::Path::new(&repo_root), skill)
@@ -468,6 +486,7 @@ pub fn harness_amend_task_contract(
     reason: String,
     approval_id: Option<String>,
 ) -> Result<String> {
+    check_json_input(&contract_json, "task contract JSON")?;
     let contract = serde_json::from_str(&contract_json)
         .map_err(|error| Error::from_reason(format!("invalid task contract JSON: {error}")))?;
     let task = harness::amend_task_contract(
@@ -488,6 +507,7 @@ pub fn harness_checkpoint_task(
     phase: String,
     input_json: String,
 ) -> Result<String> {
+    check_json_input(&input_json, "checkpoint input JSON")?;
     let input = serde_json::from_str(&input_json)
         .map_err(|error| Error::from_reason(format!("invalid checkpoint input JSON: {error}")))?;
     let checkpoint =
@@ -582,6 +602,7 @@ pub fn harness_approve_learning_capture(
     capture_digest: String,
     draft_json: String,
 ) -> Result<String> {
+    check_json_input(&draft_json, "learning memory draft JSON")?;
     let draft = serde_json::from_str(&draft_json).map_err(|error| {
         Error::from_reason(format!("invalid learning memory draft JSON: {error}"))
     })?;
@@ -709,6 +730,7 @@ pub fn harness_record_codex_app_server_event(
     method: String,
     params_json: String,
 ) -> Result<String> {
+    check_json_input(&params_json, "Codex app-server params JSON")?;
     let params = serde_json::from_str(&params_json).map_err(|error| {
         Error::from_reason(format!("invalid Codex app-server params JSON: {error}"))
     })?;
@@ -733,6 +755,7 @@ pub fn harness_decide_codex_app_server_approval(
     method: String,
     params_json: String,
 ) -> Result<String> {
+    check_json_input(&params_json, "Codex app-server params JSON")?;
     let params = serde_json::from_str(&params_json).map_err(|error| {
         Error::from_reason(format!("invalid Codex app-server params JSON: {error}"))
     })?;

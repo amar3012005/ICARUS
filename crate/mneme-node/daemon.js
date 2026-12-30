@@ -129,11 +129,27 @@ function isAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (_) { return false; }
 }
 
+// A request body is read whole, so it is capped: a larger one is refused with 413 and never buffered.
+const DAEMON_BODY_MAX = 8 * 1024 * 1024;
+
+/** The request's JSON object. An empty body is {}; a body that is not a JSON object is refused with 400
+ * and a body over DAEMON_BODY_MAX with 413. Anything else thrown here is a fault, not a refusal. */
 async function readJsonBody(req) {
   const chunks = [];
-  for await (const c of req) chunks.push(c);
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > DAEMON_BODY_MAX) throw Object.assign(new Error('request body is too large'), { status: 413 });
+    chunks.push(c);
+  }
   const raw = Buffer.concat(chunks).toString('utf8');
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  let body;
+  try { body = JSON.parse(raw); } catch (_) { throw Object.assign(new Error('request body is not JSON'), { status: 400 }); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw Object.assign(new Error('request body must be a JSON object'), { status: 400 });
+  }
+  return body;
 }
 
 function send(res, status, obj) {
@@ -218,7 +234,8 @@ function createServer(cfg) {
       }
       send(res, 404, { error: 'not found' });
     } catch (e) {
-      send(res, 500, { error: e.message || String(e) });
+      const refused = Number.isInteger(e?.status) && e.status >= 400 && e.status < 500;
+      send(res, refused ? e.status : 500, { error: e.message || String(e) });
     }
   });
 }
@@ -337,4 +354,4 @@ if (require.main === module) {
   if (runIdx >= 0) run(Number(args[runIdx + 1]) || DEFAULT_PORT);
 }
 
-module.exports = { start, stop, status, run, executeMemoryOperation, DAEMON_PROTOCOL };
+module.exports = { start, stop, status, run, executeMemoryOperation, DAEMON_PROTOCOL, readJsonBody, DAEMON_BODY_MAX };

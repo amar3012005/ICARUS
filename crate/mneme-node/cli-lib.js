@@ -476,19 +476,26 @@ function eraseOrgShard(cfg, org) {
   }
 }
 
+// A config file is a few hundred bytes; a larger one is refused, and so is any file that is not a JSON object.
+const CFG_MAX_BYTES = 1024 * 1024;
+// A vector dimension above this would allocate a Float32Array the size of a whole store row set: refused.
+const CFG_MAX_DIM = 65536;
+
 function loadCfg() {
   const repoDataRoot = findRepoIcarusDataRoot();
   const defaults = defaultCfg(repoDataRoot);
   let saved;
   try {
+    if (fs.statSync(CFG_PATH).size > CFG_MAX_BYTES) return defaults;
     saved = JSON.parse(fs.readFileSync(CFG_PATH, 'utf8'));
   } catch (_) {
     return defaults;
   }
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return defaults;
   // A file that sets only some keys keeps the defaults for the rest.
   const cfg = { ...saved };
-  if (cfg.dataRoot == null) cfg.dataRoot = defaults.dataRoot;
-  if (cfg.dim == null) cfg.dim = defaults.dim;
+  if (typeof cfg.dataRoot !== 'string' || !cfg.dataRoot) cfg.dataRoot = defaults.dataRoot;
+  if (!Number.isInteger(cfg.dim) || cfg.dim <= 0 || cfg.dim > CFG_MAX_DIM) cfg.dim = defaults.dim;
   for (const key of ['embeddings', 'llm', 'hivemind']) {
     if (defaults[key]) cfg[key] = { ...defaults[key], ...(saved[key] || {}) };
   }
@@ -648,7 +655,10 @@ function clearPersonaSkill(org, cfg) { if (cfg.llm?.personaSkills) { const next 
 // with a top-level `error` object). Preserve it instead of swallowing it and falsely reporting
 // "no chat content". Providers may also represent text as a content-part array, so normalize
 // both documented OpenAI-style shapes into ordinary rendered tokens.
+// One unfinished SSE line may wait for its newline; a longer one is a broken stream, refused.
+const SSE_LINE_MAX = 4 * 1024 * 1024;
 function consumeOpenRouterSse(buffer, onToken, onError = () => {}) {
+  if (typeof buffer !== 'string') return '';
   const lines = buffer.split(/\r?\n/);
   const remainder = lines.pop();
   for (const line of lines) {
@@ -674,6 +684,10 @@ function consumeOpenRouterSse(buffer, onToken, onError = () => {}) {
       // A malformed provider event must not make a grounded answer disappear. The next valid
       // event still renders; incomplete events remain in `remainder` until their newline arrives.
     }
+  }
+  if (remainder.length > SSE_LINE_MAX) {
+    onError('provider stream event is larger than 4 MiB');
+    return '';
   }
   return remainder;
 }
@@ -840,22 +854,42 @@ function truncateBlock(s) {
   return s.length > TRANSCRIPT_BLOCK_MAX ? s.slice(0, TRANSCRIPT_BLOCK_MAX) + '…[truncated]' : s;
 }
 
+// Only the newest TRANSCRIPT_FILE_TAIL_MAX bytes of a transcript are read: the tail is what the skill is
+// distilled from, and a bigger file is never loaded whole.
+const TRANSCRIPT_FILE_TAIL_MAX = 64 * 1024 * 1024;
+
+function readTranscriptTail(jsonlPath) {
+  const { size } = fs.statSync(jsonlPath);
+  if (size <= TRANSCRIPT_FILE_TAIL_MAX) return fs.readFileSync(jsonlPath, 'utf8');
+  const fd = fs.openSync(jsonlPath, 'r');
+  try {
+    const buf = Buffer.alloc(TRANSCRIPT_FILE_TAIL_MAX);
+    const read = fs.readSync(fd, buf, 0, buf.length, size - buf.length);
+    const tail = buf.subarray(0, read).toString('utf8');
+    return tail.slice(tail.indexOf('\n') + 1); // the first line is cut in half: drop it
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function parseClaudeTranscript(jsonlPath) {
   let raw;
-  try { raw = fs.readFileSync(jsonlPath, 'utf8'); } catch (_) { return ''; }
+  try { raw = readTranscriptTail(jsonlPath); } catch (_) { return ''; }
   const lines = [];
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
     let d;
     try { d = JSON.parse(line); } catch (_) { continue; } // a lagging/half-written last line must not kill the whole parse
+    if (!d || typeof d !== 'object') continue;
     if (d.type === 'user') {
       const content = d.message?.content;
       if (typeof content === 'string') {
         lines.push(`User: ${truncateBlock(content)}`);
       } else if (Array.isArray(content)) {
         for (const b of content) {
+          if (!b || typeof b !== 'object') continue;
           if (b.type === 'tool_result') {
-            const text = Array.isArray(b.content) ? b.content.map((c) => c.text || '').join(' ') : String(b.content || '');
+            const text = Array.isArray(b.content) ? b.content.map((c) => (c && typeof c.text === 'string' ? c.text : '')).join(' ') : String(b.content || '');
             if (text.trim()) lines.push(`  -> ${truncateBlock(text.trim())}`);
           }
         }
@@ -864,7 +898,8 @@ function parseClaudeTranscript(jsonlPath) {
       const content = d.message?.content;
       if (Array.isArray(content)) {
         for (const b of content) {
-          if (b.type === 'text' && b.text?.trim()) lines.push(`Assistant: ${truncateBlock(b.text.trim())}`);
+          if (!b || typeof b !== 'object') continue;
+          if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) lines.push(`Assistant: ${truncateBlock(b.text.trim())}`);
           else if (b.type === 'tool_use') lines.push(`Assistant ran: ${b.name}(${truncateBlock(JSON.stringify(b.input || {}))})`);
         }
       }
@@ -1716,14 +1751,20 @@ const SAVE_MEMORY_TOOL = {
   },
 };
 
+// A save call's arguments are a few hundred bytes; a provider sending more is refused, not parsed.
+const STRUCTURED_SAVE_ARGS_MAX = 256 * 1024;
 function normalizeStructuredSaveToolCall(argumentsText, knownIds = new Set()) {
+  if (typeof argumentsText !== 'string' || argumentsText.length > STRUCTURED_SAVE_ARGS_MAX) return null;
   let value;
   try { value = JSON.parse(argumentsText); } catch (_) { return null; }
-  if (!value || typeof value.title !== 'string' || !value.title.trim() || typeof value.content !== 'string' || !value.content.trim()) return null;
+  if (!value || typeof value !== 'object') return null;
+  if (typeof value.title !== 'string' || !value.title.trim() || typeof value.content !== 'string' || !value.content.trim()) return null;
   const tags = Array.isArray(value.tags) ? [...new Set(value.tags.map((tag) => String(tag).trim()).filter(Boolean))].slice(0, 8) : [];
   const entities = Array.isArray(value.entities) ? [...new Set(value.entities.map((entity) => String(entity).trim()).filter(Boolean))].slice(0, 12) : [];
-  const relationship = typeof value.relationship === 'string' && REL_WORD_TO_TYPE[value.relationship.toLowerCase()] && knownIds.has(value.related_to)
-    ? value.relationship.toLowerCase() : null;
+  // Only the words in the table are relationships: an own-property check, so "constructor" or "__proto__" is refused.
+  const relWord = typeof value.relationship === 'string' ? value.relationship.toLowerCase() : '';
+  const relationship = Object.prototype.hasOwnProperty.call(REL_WORD_TO_TYPE, relWord) && knownIds.has(value.related_to)
+    ? relWord : null;
   return {
     title: value.title.trim().slice(0, 160), content: value.content.trim(), tags,
     memoryType: ['fact', 'preference', 'decision', 'goal', 'event', 'lesson'].includes(value.memory_type) ? value.memory_type : 'fact',
