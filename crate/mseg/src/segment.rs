@@ -494,7 +494,21 @@ impl Segment {
             Store::Sealed(sealed) => mpq::from_bytes(sealed.bytes(Region::Codebook)),
             Store::Files(_) => mpq::load(&self.dir.join(format!("{}.mpq", self.name))),
         };
-        loaded.map_err(|e| MsegError::Corrupt(format!("mpq load: {e}")))
+        let codebook = loaded.map_err(|e| MsegError::Corrupt(format!("mpq load: {e}")))?;
+        // The codebook is used with this segment's vectors and codes (`recall_pq` slices each
+        // code by `m`, and each vector by `dim / m`), so it must have the shape `train_pq` writes
+        // for this dimension. The decoder checks the length and `m` against `dim` only.
+        let p = codebook.params();
+        if p.dim != self.dim() || p.m != super::pq::pick_m(self.dim()) || p.k == 0 || p.k > 256 {
+            return Err(MsegError::Corrupt(format!(
+                "pq codebook of shape m={} k={} dim={} does not fit this segment of dim {}",
+                p.m,
+                p.k,
+                p.dim,
+                self.dim()
+            )));
+        }
+        Ok(codebook)
     }
 
     /// Read-only view of the file header.

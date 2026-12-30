@@ -377,3 +377,46 @@ Commits `8730889`, `813c1c4` and `808bef7` add mutation tests for the further re
 - Recall latency and answers while the graph is still building are tested for correctness, not timed.
 - Real embeddings, Linux and Windows timings after this change: not measured.
 - Power loss and the real `fdatasync` on the user's disk: not measured.
+
+## F11 decoded regions: which test changes the decoded bytes
+
+A sealed store keeps each region encrypted on disk. A change to the ciphertext is refused by chunk authentication before any decoder sees the bytes, so a ciphertext-only test does not reach a decoder (`fuzz_sealed_files` and `read_live_texts_sealed` are of that kind). For a decoded region the test decrypts one chunk, changes its plaintext in place (the length is kept), seals it again for its own place, writes its SHA-384 into the manifest, seals the manifest again, and then reads the store through the real decoder. Every count below is 2,000 seeded iterations (`ICARUS_FUZZ_ITERATIONS=n` multiplies them); iteration 0 is the unmutated input and must be accepted with the stored content.
+
+| Store | Decoded region or file | Decoder reached | Test that changes the decoded bytes | Result |
+|---|---|---|---|---|
+| mseg, sealed | index manifest | `Sealed::open` manifest parse | `mseg/tests/f11_readers.rs::fuzz_sealed_manifest_decoder_resealed` (existed before) | no panic, no hang; opened answers equal the store |
+| mseg, sealed | slots (region 0) | `open_sealed` header and slot reads, `get`, `slot_edges`, `recall` | `mseg/tests/f11_decoded_regions.rs::fuzz_decoded_slots_region_through_open_sealed` (new) | no panic, no hang; 430 opened with changed content |
+| mseg, sealed | vectors (region 1) | `read_vector`, `recall` | `…::fuzz_decoded_vectors_region_through_open_sealed` (new) | no panic, no hang; 1,320 opened with changed content |
+| mseg, sealed | text (region 2) | `read_text` (LZ4 block, raw length check), `get` | `…::fuzz_decoded_text_region_through_open_sealed` (new) | no panic, no hang; every text within `MAX_TEXT_BYTES`; 1,997 opened with changed text |
+| mseg, sealed | edges (region 3) | `read_edge_bytes`, `slot_edges` | `…::fuzz_decoded_edges_region_through_open_sealed` (new) | no panic, no hang; 1,124 opened with changed edges |
+| mseg, sealed | PQ codebook (region 4) | `load_codebook`, `mpq::from_bytes`, `pq_codebook`, `recall_pq` | `…::fuzz_decoded_codebook_region_through_pq_codebook` (new; half the iterations forge the header shape) | two defects found and fixed, below; the final run is clean |
+| mseg, sealed | HNSW graph (region 5) | `mnsw_index::MnswIndex::load_from_buffer` on the decrypted region | `…::fuzz_decoded_graph_region_through_load_from_buffer` (new) | no panic, no hang; 0 changed graphs accepted (the frame carries SHA-384 of its body) |
+| mseg, plain | `.mpq` codebook file | `load_codebook`, `pq_codebook` | `mseg/tests/f11_readers.rs::fuzz_pq_codebook_file_through_pq_codebook` (existed); the shape fix below applies here too | no panic, no hang |
+| icarus-ledger, sealed | write log transactions (`shard.wal`) | `read_log`, `Record::decode`, `files::read_content` | `icarus-ledger/src/fuzz/f11_wal.rs::fuzz_wal_transactions_and_content_through_read_log` (existed; reseals the decoded first transaction) | no panic, no hang |
+| icarus-ledger, sealed | backup manifest (`backup-manifest`) | backup restore decode | `icarus-ledger/tests/f11_readers.rs::fuzz_backup_decoded_contents_through_restore` (existed; reseals) | no panic, no hang |
+| icarus-ledger, sealed | migration marker list (`migration`) | marker and list decode | `icarus-ledger/src/migrate/f11_tests.rs::fuzz_migration_marker_list_and_bytes` (existed; reseals) | no panic, no hang |
+| icarus-ledger, sealed | legacy signature index (`signatures`) | `parse_line`, signature lookup | `icarus-ledger/src/migrate/f11_tests.rs::fuzz_signature_index_retrieval_get` (existed; reseals) | no panic, no hang |
+| icarus-crypto, sealed | vault bundle (nested, re-signed with the root key) and base64 values | `Loaded::parse`, `unb64` | `icarus-crypto/src/vault/f11_parse.rs::fuzz_vault_nested_bundle_resigned`, `fuzz_vault_base64_values`, `fuzz_vault_file_parse_whole_file` (existed) | no panic, no hang |
+| icarus-crypto, sealed | wrapped secret | `wrap::unwrap` | `icarus-crypto/src/vault/f11_parse.rs::fuzz_wrapped_secret_decoded_bytes_rewrapped` (new: the decoded secret is changed, rewrapped and unwrapped; 2,000 round trips) and `fuzz_wrapped_secret_unwrap` (existed, ciphertext) | the secret has no format of its own; the check is the exact round trip and the label binding |
+
+Not sealed, so no decoded layer to change: the erasure log lines, `audit.jsonl`, `signatures.jsonl` on disk, the anchor file, and the public-key and signature inputs (`icarus-crypto/src/sig/f11_inputs.rs`).
+
+Task checkpoint input: `crate/mneme-node/tests/unit/f11-mutation-cli.test.mjs` now asserts that the unmutated checkpoint file reaches the parser (not refused as unreadable, oversize, or not JSON) and that the process exits 0. Its task ID comes from the contract seed's `task start`, since `TASK-1` is not a valid ID.
+
+### Defects found by the decoded-region tests, and fixed
+
+1. **A codebook of another shape was accepted and used** (`mseg/src/segment.rs`, `load_codebook`). The decoder checks the length against `m * k * (dim / m)` and `m` against `dim` only, so a header with `m = 1`, or `dim = 32` with `k = 512` (same length), was accepted. `recall_pq` then used it. Found at iteration 3 (`m = 1`). Fix: `load_codebook` refuses a codebook whose `dim` is not the segment's, whose `m` is not `pick_m(dim)` (the value `train_pq` writes), or whose `k` is 0 or above 256. This covers the sealed and the plain `.mpq` path.
+2. **A codebook with `k` above 256 panicked** (`mpq/src/format.rs`, `from_bytes`). The header check accepted it, and `PqCodebook::from_parts` asserts `k <= 256` (a code is one byte). Found at iteration 5. Fix: `from_bytes` refuses `k == 0` or `k > 256` as corrupt, before `from_parts` is reached.
+
+### What the decoded-region tests do not prove
+
+- A resealed chunk is authentic to the store key. The segment does not check the changed content against the ledger's signed records, so a changed text, vector or edge that is accepted is counted, not failed. Their truth is checked above this layer, by the ledger tests in the table.
+- The `.mpq` format has no digest, so a changed centroid is accepted. Only the shape is checked; the test counts the opened answers, and a refused codebook shows as "codebook refused" in the answer.
+- The graph region is not read by `Segment::open` (the graph is rebuilt in the background), so its decoder is reached through `load_from_buffer` directly on the decrypted bytes, not through a segment open.
+- No timing is claimed for these tests. The 2-second hang bound is a check, not a measured latency.
+
+### Test totals (this commit's tree, Linux cloud computer, release)
+
+- `cargo test --workspace --release -j2` (from `crate/`): 330 passed, 0 failed, 1 ignored (the replay helper `replay_saved_index`), 77 test binaries. The nested-bundle SLH-DSA test takes several minutes.
+- `npm run build` (`crate/mneme-node`): exit 0. `npm test`: 210 of 210. `npm run test:engine`: 31 of 31. `npm run test:smoke`: 18 of 18.
+- The mseg decoded-region tests alone: 6 of 6 (`cargo test -p mseg --release --test f11_decoded_regions`); the codebook test was run before and after the two fixes.

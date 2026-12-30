@@ -339,3 +339,62 @@ fn fuzz_wrapped_secret_unwrap() {
     }
     eprintln!("[fuzz] wrapped secret (wrap::unwrap): {n} iterations, {unwrapped} unwrapped, no panic, no hang");
 }
+
+/// The decoded side of a wrapped secret (F11): the secret that `wrap::wrap` seals is changed in
+/// place (its length kept, or grown or cut), wrapped again under the pristine key and label, and
+/// unwrapped. The decoder must return exactly the decoded bytes that were wrapped: a value that
+/// differs, or a refusal of a wrapping made from valid input, is a failure. A panic is a failure.
+/// The secret has no format of its own, so the check is the round trip and the label binding.
+#[test]
+fn fuzz_wrapped_secret_decoded_bytes_rewrapped() {
+    let kek = derive(&[1u8; 32], b"vault-id", b"icarus.test.kek");
+    let wrong = derive(&[2u8; 32], b"vault-id", b"icarus.test.kek");
+    let label = Label {
+        vault_id: "vault-id",
+        purpose: "data",
+        owner: "acme",
+    };
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    let mut rng = Rng(0xD0_0002);
+    let n = scale(2_000);
+    let mut round_trips = 0usize;
+    for i in 0..n {
+        let mut decoded = secret.clone();
+        if i > 0 {
+            match rng.below(4) {
+                0 => decoded = mutate(&mut rng, &secret),
+                1 => {
+                    let at = rng.below(decoded.len());
+                    decoded[at] ^= 1 << rng.below(8);
+                }
+                2 => decoded.truncate(rng.below(decoded.len() + 1)),
+                _ => decoded.extend((0..rng.below(40)).map(|_| rng.next() as u8)),
+            }
+        }
+        let Ok(wrapped) = wrap::wrap(&kek, &label, &decoded) else {
+            panic!("wrap::wrap: refused a {}-byte secret at iteration {i}", decoded.len());
+        };
+        match catch_unwind(AssertUnwindSafe(|| wrap::unwrap(&kek, &label, &wrapped))) {
+            Err(_) => panic!("wrap::unwrap: panic on decoded bytes at iteration {i}"),
+            Ok(None) => panic!("wrap::unwrap: refused a wrapping of valid input at iteration {i}"),
+            Ok(Some(got)) => {
+                if got.as_slice() != decoded.as_slice() {
+                    panic!("wrap::unwrap: returned other bytes than were wrapped at iteration {i}");
+                }
+                round_trips += 1;
+            }
+        }
+        // The same wrapping under another key or another owner is refused.
+        let other_owner = Label {
+            vault_id: label.vault_id,
+            purpose: label.purpose,
+            owner: "mallory",
+        };
+        assert!(
+            wrap::unwrap(&wrong, &label, &wrapped).is_none()
+                && wrap::unwrap(&kek, &other_owner, &wrapped).is_none(),
+            "wrap::unwrap: accepted a wrapping under another key or label at iteration {i}"
+        );
+    }
+    eprintln!("[fuzz] decoded wrapped secret rewrapped and unwrapped: {n} iterations, {round_trips} round trips, no panic, no hang");
+}

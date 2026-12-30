@@ -16,7 +16,7 @@ use crate::segment::Segment;
 /// Default PQ subspace count for the 1024-dim production vectors (8 dims/subspace → 128-byte
 /// code = the frozen `vector_pq` size). For other dims we fall back to the largest M ≤ 128 that
 /// divides `dim` (still ≤ 128-byte code).
-fn pick_m(dim: usize) -> usize {
+pub(crate) fn pick_m(dim: usize) -> usize {
     if dim.is_multiple_of(128) {
         128
     } else {

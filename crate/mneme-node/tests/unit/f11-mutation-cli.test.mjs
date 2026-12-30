@@ -121,8 +121,13 @@ test('a task contract or checkpoint file is read as a JSON object, or refused wi
   const file = join(root, 'contract.json');
   // The unmutated contract reaches the task parser: it is not refused for its size or as unreadable.
   writeFileSync(file, contract);
+  // The harness of the repository is initialised once, as a user does before a task starts.
+  runCli(['harness', 'init', '--agent', 'claude', '--repo', repo]);
   const seedRun = runCli(['task', 'start', '--objective', 'fuzz', '--contract', file, '--repo', repo]);
   assert.doesNotMatch(seedRun.stderr, /larger than|not valid JSON|is not a JSON object/, 'the contract seed was refused before the parser');
+  // The task the seed started: a checkpoint needs its ID (TASK- and twelve uppercase letters or digits).
+  const taskId = /TASK-[A-Z0-9]{12}/.exec(`${seedRun.stdout}\n${seedRun.stderr}`)?.[0];
+  assert.ok(taskId, `the contract seed started a task: exit ${seedRun.status}: ${seedRun.stderr.slice(0, 200)}`);
   fuzzSpawns('task start contract file', contract, 0xE5, (input) => {
     writeFileSync(file, input);
     const r = runCli(['task', 'start', '--objective', 'fuzz', '--contract', file, '--repo', repo]);
@@ -130,9 +135,14 @@ test('a task contract or checkpoint file is read as a JSON object, or refused wi
   });
   const checkpoint = JSON.stringify({ open_risks: ['none'], next_valid_action: 'continue' });
   const cpFile = join(root, 'checkpoint.json');
+  // The unmutated checkpoint reaches the parser: it is not refused as unreadable, oversize or not JSON.
+  writeFileSync(cpFile, checkpoint);
+  const seedCheckpoint = runCli(['task', 'checkpoint', taskId, '--phase', 'executing', '--input', cpFile, '--repo', repo]);
+  assert.doesNotMatch(seedCheckpoint.stderr, /cannot read checkpoint input|is larger than|not valid JSON|not a JSON object/, 'the checkpoint seed was refused before the parser');
+  assert.equal(seedCheckpoint.status, 0, `the checkpoint seed is accepted: exit ${seedCheckpoint.status}: ${seedCheckpoint.stderr.slice(0, 200)}`);
   fuzzSpawns('task checkpoint input file', checkpoint, 0xE6, (input) => {
     writeFileSync(cpFile, input);
-    const r = runCli(['task', 'checkpoint', 'TASK-1', '--phase', 'executing', '--input', cpFile, '--repo', repo]);
+    const r = runCli(['task', 'checkpoint', taskId, '--phase', 'executing', '--input', cpFile, '--repo', repo]);
     assert.ok([0, 1].includes(r.status), `task checkpoint exit ${r.status}`);
   });
 });

@@ -107,6 +107,10 @@ pub fn from_bytes(bytes: &[u8]) -> Result<PqCodebook> {
     if m == 0 || dim == 0 || !dim.is_multiple_of(m) {
         return Err(MpqError::Corrupt("bad m/dim".into()));
     }
+    // One code is one byte: k must be 1..=256. `from_parts` asserts this, so refuse it here.
+    if k == 0 || k > 256 {
+        return Err(MpqError::Corrupt(format!("bad k: {k} (a code is one byte, 1..=256)")));
+    }
     let n_cent = m
         .checked_mul(k)
         .and_then(|n| n.checked_mul(dim / m))
