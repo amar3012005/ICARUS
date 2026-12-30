@@ -51,9 +51,16 @@ Real paths on the release Mac (`#amars-macbook-pro-3`). Run them in this order, 
     mkdir -p "/Users/amar/SINGULANCE Proactive/icarus-e2e/release-0.4.0/sign-repo/release"
     cp ~/.minisign/icarus-release.pub "/Users/amar/SINGULANCE Proactive/icarus-e2e/release-0.4.0/sign-repo/release/icarus-release.pub"
     cd "/Users/amar/SINGULANCE Proactive/icarus-e2e/release-0.4.0/dist" && \
-      minisign -S -E -s ~/.minisign/icarus-release.key -c "ICARUS 0.4.0 release checksums" -t "icarus 0.4.0 SHA256SUMS" -m SHA256SUMS
+      minisign -S -s ~/.minisign/icarus-release.key -c "ICARUS 0.4.0 release checksums" -t "icarus 0.4.0 SHA256SUMS" -m SHA256SUMS
     cd "/Users/amar/SINGULANCE Proactive/icarus-e2e/release-0.4.0/sign-repo" && \
       sh scripts/release-checksums.sh check "/Users/amar/SINGULANCE Proactive/icarus-e2e/release-0.4.0/dist" 0.4.0
+
+Check `minisign -v` first: 0.12 and earlier make Ed25519 keys by default, so leave `-E` out of the `-G` line there.
+
+**Key pin.** Matching copies on the tag, the release notes and the website are a cross-check, not a pin. After making the key,
+the key holder gives the full public key (the second line of `icarus-release.pub`) in the SINGULANCE workspace chat, and posts it
+from an account of his own that does not publish the release (for example LinkedIn). The operator compares the key in the tag
+tree with the chat copy before any push, tag or publish; users compare with the key holder's own post.
 
 `-E` makes an Ed25519 key. Current minisign defaults to a key type that writes `SHA256SUMS.minisig2`,
 which `check` does not read. The public key file is one new file in a commit after `dbdb5aa`; the signature
