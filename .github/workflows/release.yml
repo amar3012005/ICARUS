@@ -28,9 +28,9 @@ jobs:
           # GitHub retired macos-13. Keep this explicitly Intel: macos-latest is ARM64.
           - host: macos-15-intel
             target: x86_64-apple-darwin
-          - host: ubuntu-latest
+          - host: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - host: ubuntu-latest
+          - host: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
     name: build-${{ matrix.target }}
     runs-on: ${{ matrix.host }}
@@ -41,16 +41,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Cross toolchain (linux aarch64)
+      # Linux is built on 22.04 so the result runs on glibc 2.35 and newer. On arm64 the GCC there
+      # cannot compile numkong's dot-product kernels, so the C code is built with LLVM's clang 18.
+      - name: C compiler (linux arm64)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update && sudo apt-get install -y clang-18
+          echo "CC=clang-18" >> "$GITHUB_ENV"
+          echo "CXX=clang++-18" >> "$GITHUB_ENV"
+
       - run: npm install
       - name: Build
         run: npx napi build --release --target ${{ matrix.target }}
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
       - uses: actions/upload-artifact@v4
         with:
           name: bindings-${{ matrix.target }}

@@ -104,7 +104,10 @@ test('REGRESSION: release artifact checksums use a Windows-portable SHA-256 impl
 test('REGRESSION: CLI releases publish and cold-verify a native Linux ARM executable', () => {
   const release = workflow('release-cli.yml');
   const ci = workflow('ci.yml');
-  assert.match(release, /host: ubuntu-24\.04-arm\s+target: aarch64-unknown-linux-gnu\s+asset: icarus-linux-arm64/);
+  // Built on 22.04: a newer runner raises the glibc floor and the binary stops starting on older Linux.
+  assert.match(release, /host: ubuntu-22\.04-arm\s+target: aarch64-unknown-linux-gnu\s+asset: icarus-linux-arm64/);
+  assert.match(release, /host: ubuntu-22\.04\s+target: x86_64-unknown-linux-gnu\s+asset: icarus-linux-x64/);
+  assert.match(release, /GLIBC_2\.35/);
   assert.match(release, /cold-linux-arm:/);
   assert.match(release, /runs-on: ubuntu-24\.04-arm/);
   assert.match(ci, /os: \[ubuntu-latest, ubuntu-24\.04-arm, macos-latest, windows-latest\]/);

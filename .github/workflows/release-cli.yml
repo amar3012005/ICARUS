@@ -84,10 +84,10 @@ jobs:
           - host: macos-15-intel
             target: x86_64-apple-darwin
             asset: icarus-darwin-x64
-          - host: ubuntu-latest
+          - host: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset: icarus-linux-x64
-          - host: ubuntu-24.04-arm
+          - host: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             asset: icarus-linux-arm64
     name: build-${{ matrix.asset }}
@@ -105,6 +105,18 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+
+      # Linux is built on 22.04 so the result runs on glibc 2.35 and newer. On arm64 the GCC there
+      # cannot compile numkong's dot-product kernels, so the C code is built with LLVM's clang 18.
+      - name: C compiler (linux arm64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update && sudo apt-get install -y clang-18
+          echo "CC=clang-18" >> "$GITHUB_ENV"
+          echo "CXX=clang++-18" >> "$GITHUB_ENV"
 
       - name: Install Node deps
         working-directory: crate/mneme-node
@@ -184,6 +196,17 @@ jobs:
           "./${{ matrix.asset }}" graph query --repo "$GRAPH_REPO" --kind find --name javascriptGraphFixture | grep -F "javascriptGraphFixture"
           "./${{ matrix.asset }}" graph query --repo "$GRAPH_REPO" --kind find --name typescriptGraphFixture | grep -F "typescriptGraphFixture"
           "./${{ matrix.asset }}" graph query --repo "$GRAPH_REPO" --kind find --name rust_graph_fixture | grep -F "rust_graph_fixture"
+
+      - name: Linux build must not need a newer glibc than 2.35
+        if: runner.os == 'Linux'
+        working-directory: crate/mneme-node
+        run: |
+          set -euo pipefail
+          for f in ${{ matrix.asset }} *.node; do
+            need="$(grep -a -o 'GLIBC_2\.[0-9]*' "$f" | sort -uV | tail -1)"
+            echo "$f needs $need"
+            [ "$(printf '%s\nGLIBC_2.35\n' "$need" | sort -V | tail -1)" = GLIBC_2.35 ]
+          done
 
       - name: Checksum
         working-directory: crate/mneme-node

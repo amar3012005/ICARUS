@@ -73,7 +73,8 @@ vector service, a relational store, and a graph database.
 ### 01 — Install the agent CLI
 
 CLI **0.4.0** (publish pending) is one self-contained binary on macOS Apple Silicon/Intel and Linux
-x64/ARM64. No Node.js or Rust toolchain is needed on those platforms. There is no Windows build in 0.4.0;
+x64/ARM64. No Node.js or Rust toolchain is needed on those platforms. Linux needs glibc 2.35 or newer
+(tested on Ubuntu 22.04, 24.04, 26.04 and Debian 12). There is no Windows build in 0.4.0;
 the last Windows build is v0.3.98.
 
 **macOS / Linux / WSL:**
