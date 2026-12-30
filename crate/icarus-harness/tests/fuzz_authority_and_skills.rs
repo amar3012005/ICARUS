@@ -432,7 +432,54 @@ fn fuzz_active_skill_selection() {
     let restored =
         build_context(root, &task_id, 1_000_000).expect("the pristine context builds again");
     assert!(sources(&restored).contains(&".icarus/skills/active/fuzz-skill.json".to_string()));
+    // The compatibility-location skill (compat.json) is mutated too, not left as a clean control: it
+    // is in the pack exactly when the same predicate holds for its bytes, and never when retired.
+    let compat_pristine =
+        serde_json::to_vec_pretty(&skill("compat", "active", "verified", &proof)).unwrap();
+    let mut compat_included = 0usize;
+    for i in 0..count {
+        let input = if i == 0 {
+            compat_pristine.clone()
+        } else {
+            mutate(&mut rng, &compat_pristine)
+        };
+        fs::write(&compat, &input).expect("write mutated compatibility skill");
+        let started = Instant::now();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            build_context(root, &task_id, 1_000_000)
+        }));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "compatibility skill context build hung at {i}"
+        );
+        fs::write(&compat, &compat_pristine).expect("restore compatibility skill");
+        let Ok(pack) = outcome else {
+            panic!("context build panicked on the compatibility skill at iteration {i}");
+        };
+        let pack = pack.unwrap_or_else(|e| {
+            panic!("context build refused on the compatibility skill at {i}: {e}")
+        });
+        let found = sources(&pack);
+        assert!(
+            !found.iter().any(|s| s.contains("retired")),
+            "a retired skill entered the pack at {i}"
+        );
+        assert!(
+            found.contains(&".icarus/skills/active/steady.json".to_string()),
+            "the intact skill was dropped at {i} while the compatibility skill was mutated"
+        );
+        let in_pack = found.contains(&".icarus/skills/compat.json".to_string());
+        let should = serde_json::from_slice::<Value>(&input)
+            .ok()
+            .map_or(false, |v| skill_should_enter_pack(&v, "test", "src/", now));
+        assert_eq!(
+            in_pack, should,
+            "compatibility skill selection disagrees with the contract at iteration {i}"
+        );
+        compat_included += usize::from(in_pack);
+    }
+    fs::write(&compat, &compat_pristine).expect("restore compatibility skill");
     eprintln!(
-        "[fuzz] active verified skills: {count} iterations, {included} selected, no panic, no hang"
+        "[fuzz] active verified skills: {count} iterations, {included} selected, {compat_included} compatibility-location selected, no panic, no hang"
     );
 }
