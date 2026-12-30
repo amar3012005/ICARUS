@@ -38,7 +38,7 @@ const warn = (text) => `${c.command('!')} ${text}`;
 // ("no value follows -> must be boolean") was tried and rejected: it would silently turn a
 // user mistyping `--k` with no value into `Number(true) === 1` instead of the intended
 // fallback default — a worse failure than the boolean-flag bug it would have fixed.
-const BOOLEAN_FLAGS = new Set(['pq', 'disable', 'yes', 'local', 'force', 'oauth-only', 'logout', 'no-mirror', 'keep-cloud', 'full', 'dry-run', 'check', 'acknowledge-dirty-current', 'codex-app-server', 'redact', 'plaintext', 'remote', 'accept-revision', 'harness', 'global']);
+const BOOLEAN_FLAGS = new Set(['pq', 'disable', 'yes', 'local', 'force', 'oauth-only', 'logout', 'no-mirror', 'keep-cloud', 'full', 'dry-run', 'check', 'acknowledge-dirty-current', 'codex-app-server', 'redact', 'plaintext', 'remote', 'accept-revision', 'harness', 'global', 'no-start']);
 
 function parseFlags(args) {
   const out = { _: [] };
@@ -1654,7 +1654,8 @@ function witnessAccess(flags) {
   return { token, ca: flags.ca ? fs.readFileSync(flags.ca) : undefined };
 }
 
-const SERVER_USAGE = `usage: icarus server start --cert <file> --key <file> [--host 127.0.0.1] [--port 8443]
+const SERVER_USAGE = `usage: icarus server setup --org <name> [--host 127.0.0.1] [--port 8443] [--cert <file> --key <file>] [--days 90] [--no-start]
+       icarus server start --cert <file> --key <file> [--host 127.0.0.1] [--port 8443]
        icarus server token create --org <name> [--role verify|witness] [--days 90] [--name <label>]
        icarus server token list
        icarus server token revoke <id>
@@ -1667,6 +1668,21 @@ async function cmdServer(flags, cfg) {
   if (sub === 'worker') return server.worker(); // started by the server itself
   if (sub === 'start') {
     await server.start(cfg, { cert: flags.cert, key: flags.key, host: flags.host, port: flags.port });
+    return;
+  }
+  if (sub === 'setup') {
+    const host = flags.host || '127.0.0.1';
+    const port = flags.port || server.DEFAULT_PORT;
+    const ready = server.setup(cfg, { org: flags.org, host, cert: flags.cert, key: flags.key, tokenDays: flags.days, name: flags.name });
+    console.log(ok(`server ready for "${c.path(flags.org)}" at https://${host}:${port}`));
+    console.log(`  certificate: ${ready.cert}${ready.generated ? c.dim('  (self-signed, made now)') : ''}`);
+    console.log(`  key:         ${ready.key}`);
+    console.log(`  token ${ready.token.id} (verify, valid until ${ready.token.expires}). It is shown once:`);
+    console.log(ready.token.token);
+    console.log(c.dim(`  check it: curl --cacert ${ready.cert} https://${host}:${port}/health  (curl needs OpenSSL 3.5 or newer for the hybrid key exchange)`));
+    if (flags['no-start']) return console.log(c.dim('  not started (--no-start): run the start command below when you are ready.'));
+    console.log(c.dim(`  start: icarus server start --cert ${ready.cert} --key ${ready.key} --host ${host} --port ${port}`));
+    await server.start(cfg, { cert: ready.cert, key: ready.key, host, port });
     return;
   }
   if (sub === 'token' && action === 'create') {

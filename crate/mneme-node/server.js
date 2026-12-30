@@ -5,9 +5,10 @@
 //
 // Every check runs in a short-lived process of its own: it reads what is on disk now, and the
 // store is locked only while it runs, so writers on the same machine are not shut out.
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const https = require('https');
+const net = require('net');
 const path = require('path');
 const tls = require('tls');
 const tokens = require('./server-tokens.js');
@@ -437,7 +438,51 @@ function witnessRequest(serverUrl, { method = 'GET', token, anchor, ca } = {}) {
   });
 }
 
+/**
+ * The TLS files `icarus server start` needs. Given --cert and --key, they are used as they are.
+ * Given neither, a self-signed certificate is made once, for this host, in the server folder
+ * (mode 0600 for the key). It is an identity for the server, not a memory key: a client that
+ * should trust it must be given the certificate itself, or a real certificate must be used.
+ */
+function prepareTls({ cert, key, host = '127.0.0.1', days = 365 } = {}) {
+  if (cert || key) {
+    if (!cert || !key) throw new Error('give both --cert and --key, or neither to make a self-signed certificate');
+    return { cert, key, generated: false };
+  }
+  const dir = path.join(tokens.SERVER_DIR, 'tls');
+  const certPath = path.join(dir, 'cert.pem');
+  const keyPath = path.join(dir, 'key.pem');
+  if (fs.existsSync(certPath) && fs.existsSync(keyPath)) return { cert: certPath, key: keyPath, generated: false };
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const sans = ['DNS:localhost', 'IP:127.0.0.1'];
+  if (!['127.0.0.1', 'localhost', '0.0.0.0', '::', '::1'].includes(host)) {
+    sans.push(net.isIP(host) ? `IP:${host}` : `DNS:${host}`);
+  }
+  const made = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+    '-keyout', keyPath, '-out', certPath, '-days', String(days), '-subj', '/CN=icarus-server',
+    '-addext', `subjectAltName=${sans.join(',')}`], { encoding: 'utf8' });
+  if (made.error && made.error.code === 'ENOENT') {
+    throw new Error('openssl is not installed, so no certificate can be made: install it, or pass --cert <file> --key <file>');
+  }
+  if (made.status !== 0) throw new Error(`openssl could not make the certificate: ${String(made.stderr || '').trim().slice(0, 300)}`);
+  fs.chmodSync(keyPath, 0o600);
+  return { cert: certPath, key: keyPath, generated: true };
+}
+
+/**
+ * `icarus server setup`: the one command that prepares a server on a machine that already has its
+ * keys (`icarus init`). It makes the TLS files when none are given and one verify token for one
+ * tenant, which is shown once. It does not start the server; the caller does that.
+ */
+function setup(cfg, { org, host = '127.0.0.1', cert, key, tokenDays = 90, name = 'server setup' } = {}) {
+  if (!org) throw new Error('icarus server setup needs --org <name>: the one tenant the token opens');
+  if (!keys.status()) throw new Error('ICARUS_VAULT_NOT_INITIALISED: no key vault yet. Run: icarus init');
+  const tls = prepareTls({ cert, key, host });
+  const token = tokens.create(cfg, { org, role: 'verify', days: tokenDays, name });
+  return { ...tls, host, token };
+}
+
 module.exports = {
   PQ_GROUP, DEFAULT_PORT, LIMITS, tlsSettings, algorithms, createServer, start, worker,
-  witness, resetWitness, witnessRequest, redact, parseAnchor, readJson,
+  witness, resetWitness, witnessRequest, redact, parseAnchor, readJson, prepareTls, setup,
 };
