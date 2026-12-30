@@ -102,6 +102,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crate
+          # A cache built on a newer runner image links a newer glibc.
+          key: ${{ matrix.host }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
