@@ -24,12 +24,16 @@ fn vector(seed: u64, dim: usize) -> Vec<f32> {
 }
 
 fn insert(seg: &mut Segment, seed: u64, dim: usize) -> u32 {
-    seg.insert(MemoryInput::new(format!("record {seed}"), vector(seed, dim)))
-        .unwrap()
+    seg.insert(MemoryInput::new(
+        format!("record {seed}"),
+        vector(seed, dim),
+    ))
+    .unwrap()
 }
 
 fn top(seg: &mut Segment, seed: u64, dim: usize, k: usize) -> Vec<Hit> {
-    seg.recall(&vector(seed, dim), &Filter::default(), k).unwrap()
+    seg.recall(&vector(seed, dim), &Filter::default(), k)
+        .unwrap()
 }
 
 fn assert_first_hit(seg: &mut Segment, seed: u64, dim: usize, id: u32) {

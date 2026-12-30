@@ -182,7 +182,9 @@ fn fuzz_harness_manifest_policy_and_snapshot_files() {
     // The original still reads after the fuzzing.
     assert!(read_all(root));
     assert_eq!(
-        read_snapshot(root, SNAPSHOT).expect("snapshot").expect("present")["seq"],
+        read_snapshot(root, SNAPSHOT)
+            .expect("snapshot")
+            .expect("present")["seq"],
         1
     );
 }

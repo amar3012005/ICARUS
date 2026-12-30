@@ -124,7 +124,10 @@ fn write_tree(files: &[(PathBuf, Vec<u8>)], dir: &Path) {
 fn populate(dir: &Path) {
     let mut seg = Segment::create_sealed(dir, NAME, DIM, &KEY, TENANT, STORE).expect("create");
     for i in 0..60u32 {
-        let text = format!("record {i} {}", "padding ".repeat(1 + (i as usize * 7) % 23));
+        let text = format!(
+            "record {i} {}",
+            "padding ".repeat(1 + (i as usize * 7) % 23)
+        );
         let vector: Vec<f32> = (0..DIM)
             .map(|d| ((i + d as u32) % 11) as f32 - 5.0)
             .collect();
@@ -159,7 +162,10 @@ fn open_and_read(work: &Path) -> Option<String> {
         }
     }
     if let Ok(hits) = seg.recall(&[1.0; DIM], &Filter::default(), 5) {
-        seen.push_str(&format!("r:{:?}", hits.iter().map(|h| h.slot_id).collect::<Vec<_>>()));
+        seen.push_str(&format!(
+            "r:{:?}",
+            hits.iter().map(|h| h.slot_id).collect::<Vec<_>>()
+        ));
     }
     Some(seen)
 }

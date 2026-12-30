@@ -293,7 +293,9 @@ fn run_signed(
     store.enable_hnsw().expect("hnsw");
     let enable_ms = millis(at);
     let ready_ms = await_graph(|| store.hnsw_ready(), at);
-    eprintln!("[f11] first graph: enable returned in {enable_ms:.1} ms, ready after {ready_ms:.1} ms");
+    eprintln!(
+        "[f11] first graph: enable returned in {enable_ms:.1} ms, ready after {ready_ms:.1} ms"
+    );
     run_queries(&mut t, queries, |q| {
         store
             .recall(q, &Filter::default(), TOP_K)

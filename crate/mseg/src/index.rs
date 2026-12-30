@@ -83,7 +83,11 @@ impl AsyncIndexer {
     /// An index of dimension `dim` that is built in the background from `snapshot` (live slot
     /// ids and their vectors, all of dimension `dim`). Returns at once; [`AsyncIndexer::is_ready`]
     /// turns true when the snapshot is in the graph. An empty snapshot is ready at once.
-    pub fn build(dim: usize, capacity: usize, snapshot: Vec<(u32, Vec<f32>)>) -> Result<AsyncIndexer> {
+    pub fn build(
+        dim: usize,
+        capacity: usize,
+        snapshot: Vec<(u32, Vec<f32>)>,
+    ) -> Result<AsyncIndexer> {
         Self::start(MnswIndex::new(dim, capacity).map_err(map_err)?, snapshot)
     }
 

@@ -400,7 +400,11 @@ export declare class MnemeStore {
    * HIVEMIND layers, separated, for layer-filtered recall.
    */
   insertLayered(text: string, vector: Float32Array, validFrom: number, layer: number): number
-  /** Build the HNSW overlay over all current vectors (call after a bulk load). */
+  /**
+   * Start the HNSW overlay over all current vectors (F11). The graph is built in a background
+   * thread: this returns once the vectors are copied, and recall is an exact scan until the
+   * graph is complete, with the same answers. Closing the store stops a build that is running.
+   */
   enableHnsw(): void
   /**
    * Train this shard's PQ (Product Quantization) codebook and encode every live vector into

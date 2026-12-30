@@ -306,3 +306,66 @@ A store whose graph is enabled pays this at the first `enable_hnsw`, not at open
 - Graph rebuild when the graph is enabled: 13.5 s (clustered) to 53.5 s (uniform random) at 10,000 x 1024 (above). Options not taken: parallel rebuild (changes the graph shape and the latency, as recorded in this file for parallel build), a smaller `efc` (costs recall), or a verified usearch format (none exists).
 - Fuzzing of the Harness files (`icarus-harness`), and of the `.edg` and `.vec` files of an encrypted store beyond the store-level pass: not done in this pass.
 - The replay helper `replay_saved_index` stays ignored; it is a debugging aid.
+
+## F11 background graph build (30 December, current)
+
+This section is current. It replaces "Graph rebuild when the graph is enabled" and the "Not fuzzed" list above, where they differ.
+
+Machine: Apple M5 Max Mac (`#amars-macbook-pro-3`), Darwin 27.0.0 arm64, rustc 1.100.1, Node v24.22.1. Code: `01c6203` plus the commit that adds this section. Vectors: the same seeded clustered vectors as above (synthetic, not real embeddings). Command: `bash bench/run_f11.sh` (quiet), and `F11_BUSY=4 bash bench/run_f11.sh` (loaded: four busy threads spin during the signed inserts).
+
+### What changed
+
+`enable_hnsw` copies the live vectors and returns; the graph is built in a background thread. Until the build is complete, recall is an exact scan of the live records, which gives the same answers as the graph; then it uses the graph. A saved `.mnsw` is written only when the graph is complete and is not loaded at open. Writes made during the build are queued behind it in order. A flush during the build writes no graph and does not wait. Closing the store stops a build that is running after the add in hand.
+
+### Timings: 10,000 records, 1024 dimensions, signed and encrypted, key file (passphrase derivation excluded)
+
+| Measure | Quiet | Loaded (4 busy threads) | Target | Verdict |
+|---|---:|---:|---|---|
+| Store open, graph not enabled (p50) | 103.3 ms | 102.7 ms | - | - |
+| Open with the graph enabled, to the return of `enable_hnsw` (p50 / max) | 108.8 / 113.6 ms | 108.1 / 112.8 ms | open <= 2 s | MET |
+| `enable_hnsw` return alone | 12.5 ms | 7.6 ms | - | - |
+| Graph complete, measured from open (p50) | 52.8 s | 52.7 s | none (recall is exact until then) | - |
+| Signed insert p50 / p95 | 8.96 / 11.59 ms | 5.93 / 7.03 ms | p95 <= 15 ms | MET in both |
+| Recall p50 ratio, signed / plain | 1.0087 | 0.9970 | <= 1.20 | MET in both |
+| `verify_all` after the timed inserts | ok | ok | - | - |
+
+Raw JSON, quiet: `{"records":10000,"dim":1024,"busy_threads":0,"signed_encrypted":{"insert_ms_p50":8.957,"insert_ms_p95":11.590,"insert_ms_max":308.375,"open_ms_p50":103.3},"graph_enable_return_ms":12.54,"graph_build_ms":52690.4,"open_with_graph_ms_p50":108.8,"open_with_graph_ms_max":113.6,"graph_ready_after_open_ms_p50":52774.6,"passphrase_derivation_ms":89.0,"passphrase_open_with_graph_ms_p50":98.8,"recall_p50_ratio":1.0087,"insert_p95_ms":11.590}`
+
+Raw JSON, loaded: `{"records":10000,"dim":1024,"busy_threads":4,"signed_encrypted":{"insert_ms_p50":5.934,"insert_ms_p95":7.028,"insert_ms_max":254.106,"open_ms_p50":102.7},"graph_enable_return_ms":7.64,"graph_build_ms":52622.8,"open_with_graph_ms_p50":108.1,"open_with_graph_ms_max":112.8,"graph_ready_after_open_ms_p50":52726.1,"passphrase_derivation_ms":88.5,"passphrase_open_with_graph_ms_p50":99.0,"recall_p50_ratio":0.9970,"insert_p95_ms":7.028}`
+
+Components, same runs: ML-DSA-65 sign p50 0.52 ms, verify p50 0.097 ms, one `fdatasync` p50 4.1 ms (quiet, p95 8.0 ms) and 4.0 ms (loaded, p95 4.1 ms). Quiet inserts over 30 ms: 156 (the checkpoints every 1024 records, at about 250 to 300 ms, and fsync outliers). The insert p95 is set by the fsync-bound commit.
+
+Notes on the loaded case. The earlier loaded miss (62.46 ms at `c464d20`) was measured while other coders' builds ran on the same machine; it is not the same load and it is not re-measured as the same case. The four busy threads here give a light, deterministic load; the insert p95 stayed under the target.
+
+Discrepancy, not resolved: the earlier separate measurement of the clustered graph build on this Mac was 13.5 s (above). This run measures 52.7 s for the same kind of vectors inside the benchmark, so the figure for the build is not settled. Both are reported; only the open target is claimed.
+
+### Behaviour during a build: tests
+
+- `crate/mseg/tests/background_graph.rs` (5 tests): recall gives the same answers before and after the graph is ready; an empty segment is ready at once; a write and a delete during the build are kept (the freed slot is reused, the deleted record does not come back, the new record is found); a flush during the build writes no graph and does not wait; closing during the build does not wait for the graph.
+- `crate/icarus-ledger/tests/background_graph.rs` (2 tests): signed writes and a delete during the build survive a reopen, and the store verifies; closing during the build leaves a store that verifies and erases.
+- Caveat: these tests call `hnsw_ready` and `index_drain`, which do not exist at `01c6203`, so they do not compile there. They were not run against the old code. The 1,500-record ledger test does not assert that the build is still running when the delete happens (the build may finish first); the mseg test does assert it (20,000 records).
+
+### Fuzzing: new parser coverage (seeded mutation, release build)
+
+| Input | Where | Iterations | Result |
+|---|---|---:|---|
+| Harness `.icarus/runtime/fuzz/state.json` | `icarus-harness/tests/fuzz_files.rs` | 2,000 | no panic, no hang; the manifest read in 2,000 |
+| Harness `.icarus/policies/default.yaml` | same | 2,000 | no panic, no hang; the manifest read in 2,000 |
+| Harness `.icarus/manifest.yaml` | same | 2,000 | no panic, no hang; the manifest read in 237 |
+| Encrypted vector chunk (`sealed/1-…`) | `mseg/tests/fuzz_sealed_files.rs` | 1,500 | 54 opened, all with the original content, 0 with changed bytes; no panic, no hang |
+| Encrypted edge chunk (`sealed/3-…`) | same | 1,500 | 54 opened, all with the original content, 0 with changed bytes; no panic, no hang |
+| Encrypted sealed index (`sealed/index`) | same | 1,500 | 45 opened, all with the original content, 0 with changed bytes; no panic, no hang |
+
+The encrypted files are mutated on disk and read back through the segment's own reader (every slot, its vector, its edges and a recall); the parser is therefore exercised through the real read path, not on a copy of its bytes. No crash was found, so nothing needed a fix in this step. Harness coverage is the manifest, policy and snapshot readers; other harness readers are not fuzzed.
+
+### Test totals (this commit's tree, macOS, release)
+
+- `cargo test --workspace --release`: 269 passed, 0 failed, 1 ignored (the replay helper `replay_saved_index`).
+- `npm run build`: exit 0. `npm test`: 187 of 187. `npm run test:engine`: 28 of 28. `npm run test:smoke`: 18 of 18.
+
+### Still not proven
+
+- Time to a complete graph at 10,000 x 1,024 is 52.7 s here and is not a target; the discrepancy with the earlier 13.5 s figure is open.
+- Recall latency and answers while the graph is still building are tested for correctness, not timed.
+- Real embeddings, Linux and Windows timings after this change: not measured.
+- Power loss and the real `fdatasync` on the user's disk: not measured.

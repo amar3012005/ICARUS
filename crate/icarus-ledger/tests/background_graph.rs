@@ -60,7 +60,13 @@ impl World {
         }
     }
     fn vault(&self) -> Vault {
-        Vault::open(&self.keys_dir(), &Credentials::default(), &self.apart(), None).unwrap()
+        Vault::open(
+            &self.keys_dir(),
+            &Credentials::default(),
+            &self.apart(),
+            None,
+        )
+        .unwrap()
     }
     fn open(&self, vault: &mut Vault) -> SignedShard {
         SignedShard::open(&self.data(), TENANT, DIM, self.keys(), vault).unwrap()
@@ -88,10 +94,15 @@ fn signed_writes_and_a_delete_during_the_build_survive_a_reopen() {
 
         store.index_drain();
         assert!(store.hnsw_ready());
-        let hits = store.recall(&vector(900_001), &Filter::default(), 1).unwrap();
+        let hits = store
+            .recall(&vector(900_001), &Filter::default(), 1)
+            .unwrap();
         assert_eq!(hits.first().map(|h| h.text.as_str()), Some("needle"));
         let hits = store.recall(&vector(3), &Filter::default(), 10).unwrap();
-        assert!(hits.iter().all(|h| h.text != "record 3"), "deleted record came back");
+        assert!(
+            hits.iter().all(|h| h.text != "record 3"),
+            "deleted record came back"
+        );
         store.flush().unwrap();
         assert!(store.verify_all().unwrap().ok());
     }
@@ -101,7 +112,9 @@ fn signed_writes_and_a_delete_during_the_build_survive_a_reopen() {
     assert!(store.verify_all().unwrap().ok());
     store.enable_hnsw().unwrap();
     store.index_drain();
-    let hits = store.recall(&vector(900_001), &Filter::default(), 1).unwrap();
+    let hits = store
+        .recall(&vector(900_001), &Filter::default(), 1)
+        .unwrap();
     assert_eq!(hits.first().map(|h| h.text.as_str()), Some("needle"));
     let hits = store.recall(&vector(42), &Filter::default(), 1).unwrap();
     assert_eq!(hits.first().map(|h| h.text.as_str()), Some("record 42"));
