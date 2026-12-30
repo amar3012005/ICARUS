@@ -506,3 +506,6 @@ fn mneme_python(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(init_vault, m)?)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod anchor_fuzz;

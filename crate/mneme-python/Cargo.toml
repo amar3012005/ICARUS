@@ -36,3 +36,8 @@ mneme-bm25 = { path = "../mneme-bm25" }
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 
 [build-dependencies]
+
+[dev-dependencies]
+# The fuzz test in src/anchor_fuzz.rs runs the binding's check from Rust, which needs an embedded
+# interpreter; a wheel build never links it.
+pyo3 = { version = "0.30", features = ["abi3-py39", "auto-initialize"] }

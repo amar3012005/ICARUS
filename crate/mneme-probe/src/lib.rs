@@ -60,7 +60,9 @@ pub fn record_stride(dim: usize) -> usize {
 /// Total on-disk size for `count` records of dimension `dim`.
 #[inline]
 pub fn segment_len(count: usize, dim: usize) -> usize {
-    HEADER_SIZE + count * record_stride(dim)
+    // Saturating: a header claiming more records than any file can hold must not wrap around to
+    // a small length that a short file would then match.
+    HEADER_SIZE.saturating_add(count.saturating_mul(record_stride(dim)))
 }
 
 /// Errors surfaced by the probe. Small and explicit — no `unwrap` on the hot path,
@@ -379,11 +381,23 @@ impl Eq for Hit {}
 /// Read a row-major little-endian float32 matrix (`rows × dim`) from a `.bin` file.
 /// Used by the bench to load the generator's `corpus_f32.bin` / `queries_f32.bin`.
 pub fn load_f32_matrix(path: &Path, dim: usize) -> Result<Vec<Vec<f32>>> {
+    if dim == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "matrix dimension must be positive",
+        )
+        .into());
+    }
+    // Checked: a dimension whose byte width wraps would make the row size 0 or a wrong size.
+    let row_bytes = dim.checked_mul(4).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "matrix dimension is too large")
+    })?;
     let bytes = std::fs::read(path)?;
-    let row_bytes = dim * 4;
     if bytes.len() % row_bytes != 0 {
         return Err(ProbeError::TruncatedOrCorrupt {
-            expected: (bytes.len() / row_bytes + 1) * row_bytes,
+            expected: (bytes.len() / row_bytes)
+                .saturating_add(1)
+                .saturating_mul(row_bytes),
             actual: bytes.len(),
         });
     }

@@ -88,6 +88,14 @@ pub fn bm25_search(
     if query_terms.is_empty() || docs.is_empty() {
         return Vec::new();
     }
+    // Parameters outside the BM25 domain (a negative or non-finite k1, a b outside [0, 1]) can
+    // make the length-normalized denominator vanish or change sign, ranking by infinite or NaN
+    // scores. Refuse them instead of returning such hits.
+    if !(params.k1.is_finite() && params.k1 >= 0.0)
+        || !(params.b.is_finite() && (0.0..=1.0).contains(&params.b))
+    {
+        return Vec::new();
+    }
 
     // Pass 1: corpus statistics. `doc_freq` counts DOCUMENTS containing a term at least once
     // (not total occurrences) -- that distinction is what makes it a document frequency rather

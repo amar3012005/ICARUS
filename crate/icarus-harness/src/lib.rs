@@ -4138,9 +4138,13 @@ fn load_authority_snapshot(root: &Path) -> Result<AuthoritySnapshot> {
 /// for ordinary local work, but never enough to authorize an external mutation.
 pub fn inspect_authority_sync(repo_root: &Path) -> Result<AuthoritySyncInspection> {
     let root = canonical_root(repo_root)?;
+    let conflict_present = authority_conflict_path(&root).exists();
     let conflict = File::open(authority_conflict_path(&root))
         .ok()
         .and_then(|file| serde_json::from_reader::<_, AuthoritySyncConflict>(file).ok());
+    // A conflict record that is present but unreadable still blocks outbound requests (see
+    // `build_authority_sync_request`), so the report must never read as a clean cache.
+    let unreadable_conflict = conflict_present && conflict.is_none();
     match load_authority_snapshot(&root) {
         Ok(snapshot) => Ok(AuthoritySyncInspection {
             schema_version: 1,
@@ -4149,6 +4153,8 @@ pub fn inspect_authority_sync(repo_root: &Path) -> Result<AuthoritySyncInspectio
             usable_for_external_actions: false,
             reason: if conflict.is_some() {
                 "authority revision conflict is pending; local context remains on the cached revision and outbound sync is blocked".into()
+            } else if unreadable_conflict {
+                "authority revision conflict record is present but cannot be read; local context remains on the cached revision and outbound sync is blocked until it is resolved".into()
             } else {
                 "cached authority is valid for local context only; external actions require a live remote approval".into()
             },
@@ -4165,7 +4171,11 @@ pub fn inspect_authority_sync(repo_root: &Path) -> Result<AuthoritySyncInspectio
             configured: authority_snapshot_path(&root).exists(),
             usable_for_local_tasks: false,
             usable_for_external_actions: false,
-            reason: error.to_string(),
+            reason: if unreadable_conflict {
+                format!("{error}; an authority revision conflict record is also present and cannot be read, so outbound sync is blocked")
+            } else {
+                error.to_string()
+            },
             scope: None,
             repo_id: None,
             revision: None,
@@ -6203,6 +6213,10 @@ fn skills_match_contract(skill: &Value, contract: &TaskContract) -> bool {
     let patterns = string_list(skill.get("file_patterns"));
     !patterns.is_empty()
         && patterns.iter().any(|skill_pattern| {
+            // A blank pattern names no path; its empty prefix would otherwise overlap every path.
+            if skill_pattern.trim().is_empty() {
+                return false;
+            }
             let skill_prefix = normalized_pattern_prefix(skill_pattern);
             contract.allowed_paths.iter().any(|allowed| {
                 let allowed_prefix = normalized_pattern_prefix(allowed);
