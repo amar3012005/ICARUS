@@ -302,12 +302,12 @@ impl SignedShard {
         match &self.state {
             State::Ready | State::Legacy => {}
             State::Damaged(reason) => {
-                return Err(tampered(format!("{reason}; nothing was written")))
+                return Err(tampered(format!("{reason}; nothing was written")));
             }
             State::Absent => {
                 return Err(Error::RolledBack(
                     "the store is gone; nothing was written".into(),
-                ))
+                ));
             }
         }
         if old_keys.iter().any(|k| k.len() != OLD_PUBLIC_KEY_LEN) {
@@ -832,4 +832,144 @@ pub(crate) fn finish_interrupted(
     let anchor = anchor::Slot::of(&keys.anchors, data_root, tenant);
     pending.finish(&dir, tenant, &anchor)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod fuzz_signature_index {
+    //! Seeded mutation fuzzing of the legacy `signatures.jsonl` index (F11). The file is read
+    //! line by line and each slot's last line is indexed by byte offset; the offsets are then
+    //! used to read the signature back. A malformed line is skipped, an over-long one is passed
+    //! over. Every indexed offset must hold a line that parses to the slot it is listed under,
+    //! within the file. A panic or a hang is a failure. `ICARUS_FUZZ_ITERATIONS=n` multiplies
+    //! the count.
+
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::time::{Duration, Instant};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// Lines for nine slots, and one line longer than the line limit between them.
+    fn sample() -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..24u32 {
+            out.extend_from_slice(
+                format!(
+                    "{{\"slot_id\":{},\"signature\":\"c2lnAAEC\",\"key_id\":\"k{}\"}}\n",
+                    i % 9,
+                    i % 3
+                )
+                .as_bytes(),
+            );
+            if i == 11 {
+                out.extend(std::iter::repeat_n(b'x', 70_000));
+                out.push(b'\n');
+            }
+        }
+        out
+    }
+
+    fn mutate(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
+        let mut out = base.to_vec();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(out.len().max(1));
+            match rng.below(9) {
+                0 if !out.is_empty() => out[at] ^= 1 << rng.below(8),
+                1 if !out.is_empty() => out[at] = rng.next() as u8,
+                2 if !out.is_empty() => {
+                    const SYNTAX: &[u8] = b"{}[]:,\"\\\n 0-9";
+                    out[at] = SYNTAX[rng.below(SYNTAX.len())];
+                }
+                3 => out.truncate(at),
+                4 => out.extend((0..1 + rng.below(48)).map(|_| b' ' + rng.below(90) as u8)),
+                5 if !out.is_empty() => {
+                    let len = 1 + rng.below(out.len() - at);
+                    out.drain(at..at + len);
+                }
+                6 if !out.is_empty() => {
+                    let end = (at + 1 + rng.below(200)).min(out.len());
+                    let copy = out[at..end].to_vec();
+                    out.splice(at..at, copy);
+                }
+                7 => out.insert(at, b'\n'),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fuzz_signature_index_offsets() {
+        let pristine = sample();
+        let index = index_lines(&pristine[..]).expect("the pristine file indexes");
+        assert_eq!(index.len(), 9, "one indexed line per slot");
+        let count = 2_000
+            * std::env::var("ICARUS_FUZZ_ITERATIONS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+        let mut rng = Rng(0x51_6E);
+        let mut indexed = 0;
+        for i in 0..count {
+            let input = if i == 0 {
+                pristine.clone()
+            } else {
+                mutate(&mut rng, &pristine)
+            };
+            let started = Instant::now();
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                index_lines(&input[..]).map(|found| {
+                    found
+                        .into_iter()
+                        .map(|(slot, (at, len))| (slot, at, len))
+                        .collect::<Vec<_>>()
+                })
+            }));
+            let took = started.elapsed();
+            let fail = |what: &str| -> ! {
+                let saved =
+                    std::env::temp_dir().join(format!("icarus-fuzz-signature-index-{i}.bin"));
+                let _ = std::fs::write(&saved, &input);
+                panic!(
+                    "signature index {what} at iteration {i}, input saved to {}",
+                    saved.display()
+                )
+            };
+            if outcome.is_err() {
+                fail("panic");
+            }
+            if took > Duration::from_secs(2) {
+                fail("hang");
+            }
+            let Ok(Ok(entries)) = outcome else {
+                continue;
+            };
+            for (slot, at, len) in entries {
+                let (at, len) = (at as usize, len as usize);
+                if at + len > input.len() {
+                    fail("offset past the end of the file");
+                }
+                let parsed = parse_line(&input[at..at + len]).map(|(s, _)| s);
+                if parsed != Some(slot) {
+                    fail("offset that does not hold a line for its slot");
+                }
+                indexed += 1;
+            }
+        }
+        eprintln!(
+            "[fuzz] signature index: {count} iterations, {indexed} offsets checked, no panic, no hang"
+        );
+    }
 }

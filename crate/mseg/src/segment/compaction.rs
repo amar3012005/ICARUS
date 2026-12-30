@@ -82,16 +82,28 @@ impl Journal {
         if count.checked_mul(MOVE_BYTES)? != entries.len() {
             return None;
         }
+        // Only the bytes encode writes are accepted: no flag bits beyond the two known ones, and
+        // a pointer that is absent is zero. Anything else would decode and then encode to other
+        // bytes, so the journal kept would not be the one on disk.
         let moves = entries
             .as_chunks::<MOVE_BYTES>()
             .0
             .iter()
-            .map(|e| Move {
-                slot: u32_at(e, 0),
-                text_ptr: (e[4] & HAS_TEXT != 0).then(|| u32_at(e, 5)),
-                edge_ptr: (e[4] & HAS_EDGES != 0).then(|| u32_at(e, 9)),
+            .map(|e| {
+                let kinds = e[4];
+                if kinds & !(HAS_TEXT | HAS_EDGES) != 0
+                    || (kinds & HAS_TEXT == 0 && u32_at(e, 5) != 0)
+                    || (kinds & HAS_EDGES == 0 && u32_at(e, 9) != 0)
+                {
+                    return None;
+                }
+                Some(Move {
+                    slot: u32_at(e, 0),
+                    text_ptr: (kinds & HAS_TEXT != 0).then(|| u32_at(e, 5)),
+                    edge_ptr: (kinds & HAS_EDGES != 0).then(|| u32_at(e, 9)),
+                })
             })
-            .collect();
+            .collect::<Option<Vec<Move>>>()?;
         Some(Journal {
             text_len: u64_at(8),
             edge_len: u64_at(16),
@@ -434,5 +446,198 @@ impl Segment {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fuzz_journal {
+    //! Seeded mutation fuzzing of `Journal::decode` (F11). Each journal is mutated two ways: as
+    //! raw bytes, which the checksum should refuse, and in its body with the checksum recomputed,
+    //! so the structural checks behind the checksum run too. A refusal is an ordinary answer; a
+    //! panic or a hang is a failure. Whatever decode accepts must encode back to the same bytes:
+    //! a journal that holds bytes the decoder keeps and drops is a wrong acceptance.
+    //! `ICARUS_FUZZ_ITERATIONS=n` multiplies the counts. A failing input is saved to the temp
+    //! folder.
+
+    use super::*;
+    use std::fs;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::time::{Duration, Instant};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    const EXTREMES: [u32; 7] = [0, 1, 2, 0xff, 0x7fff_ffff, 0x8000_0000, u32::MAX];
+
+    fn scale(base: usize) -> usize {
+        base * std::env::var("ICARUS_FUZZ_ITERATIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    }
+
+    /// Forty moves, some with a text block, some with edges, and an edge region.
+    fn sample() -> Journal {
+        Journal {
+            text_len: 4096,
+            edge_len: 96,
+            moves: (0..40u32)
+                .map(|slot| Move {
+                    slot,
+                    text_ptr: (slot % 3 != 0).then_some(slot * 16),
+                    edge_ptr: (slot % 4 == 1).then_some(slot * 24),
+                })
+                .collect(),
+        }
+    }
+
+    /// Raw byte changes, as a crash or a disk would leave them.
+    fn mutate_raw(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
+        let mut out = base.to_vec();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(out.len().max(1));
+            match rng.below(8) {
+                0 if !out.is_empty() => out[at] ^= 1 << rng.below(8),
+                1 if !out.is_empty() => out[at] = rng.next() as u8,
+                2 | 3 => {
+                    let value = if rng.below(4) == 0 {
+                        rng.next() as u32
+                    } else {
+                        EXTREMES[rng.below(EXTREMES.len())]
+                    };
+                    for (n, slot) in out.iter_mut().skip(at).take(4).enumerate() {
+                        *slot = value.to_le_bytes()[n];
+                    }
+                }
+                4 => out.truncate(at),
+                5 => out.extend((0..1 + rng.below(64)).map(|_| rng.next() as u8)),
+                6 if !out.is_empty() => {
+                    let len = 1 + rng.below(out.len() - at);
+                    out.drain(at..at + len);
+                }
+                7 if !out.is_empty() => {
+                    let len = 1 + rng.below(out.len() - at);
+                    let copy = out[at..at + len].to_vec();
+                    out.splice(at..at, copy);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Changes to the body, then a fresh checksum: the header counts, the move entries and the
+    /// length checks are what decides these.
+    fn mutate_body(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
+        let mut out = base[..base.len() - 8].to_vec();
+        for _ in 0..1 + rng.below(3) {
+            let at = if rng.below(4) == 0 {
+                24.min(out.len().saturating_sub(1))
+            } else {
+                rng.below(out.len().max(1))
+            };
+            match rng.below(5) {
+                0 if !out.is_empty() => out[at] ^= 1 << rng.below(8),
+                1 if !out.is_empty() => out[at] = rng.next() as u8,
+                2 => {
+                    let value = EXTREMES[rng.below(EXTREMES.len())];
+                    for (n, slot) in out.iter_mut().skip(at).take(4).enumerate() {
+                        *slot = value.to_le_bytes()[n];
+                    }
+                }
+                3 => out.truncate(at),
+                _ => out.extend((0..1 + rng.below(40)).map(|_| rng.next() as u8)),
+            }
+        }
+        let sum = checksum(&out);
+        out.extend_from_slice(&sum.to_le_bytes());
+        out
+    }
+
+    fn save(label: &str, i: usize, input: &[u8]) -> std::path::PathBuf {
+        let saved = std::env::temp_dir().join(format!(
+            "icarus-fuzz-journal-{}-{i}.bin",
+            label.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+        ));
+        let _ = fs::write(&saved, input);
+        saved
+    }
+
+    /// Returns how many inputs decode accepted.
+    fn fuzz(
+        label: &str,
+        pristine: &[u8],
+        count: usize,
+        mutate: fn(&mut Rng, &[u8]) -> Vec<u8>,
+    ) -> usize {
+        let mut rng = Rng(0x7A3D ^ label.len() as u64);
+        let mut accepted = 0;
+        for i in 0..count {
+            let input = if i == 0 {
+                pristine.to_vec()
+            } else {
+                mutate(&mut rng, pristine)
+            };
+            let started = Instant::now();
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                Journal::decode(&input).map(|journal| journal.encode())
+            }));
+            let took = started.elapsed();
+            if outcome.is_err() || took > Duration::from_secs(2) {
+                let saved = save(label, i, &input);
+                panic!(
+                    "{label}: {} at iteration {i}, input saved to {}",
+                    if outcome.is_err() { "panic" } else { "hang" },
+                    saved.display()
+                );
+            }
+            if let Ok(Some(encoded)) = outcome {
+                accepted += 1;
+                if encoded != input {
+                    let saved = save(label, i, &input);
+                    panic!(
+                        "{label}: wrong acceptance at iteration {i}: the journal decodes but encodes to other bytes; input saved to {}",
+                        saved.display()
+                    );
+                }
+            } else {
+                assert!(i != 0, "{label}: the pristine journal was refused");
+            }
+        }
+        eprintln!("[fuzz] {label}: {count} iterations, {accepted} accepted, no panic, no hang");
+        accepted
+    }
+
+    #[test]
+    fn fuzz_compaction_journal_decode() {
+        let pristine = sample().encode();
+        assert!(Journal::decode(&pristine).is_some());
+        fuzz(
+            "compaction journal raw bytes",
+            &pristine,
+            scale(2_000),
+            mutate_raw,
+        );
+        fuzz(
+            "compaction journal body",
+            &pristine,
+            scale(2_000),
+            mutate_body,
+        );
+        assert!(
+            Journal::decode(&pristine).is_some(),
+            "the original still decodes"
+        );
     }
 }

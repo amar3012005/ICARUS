@@ -274,3 +274,164 @@ pub fn run(
     record_adapter_lifecycle(repo_root, task_id, "adapter_session_ended", exit_code)?;
     result
 }
+
+#[cfg(test)]
+mod fuzz_line_parser {
+    //! Seeded mutation fuzzing of `read_message` (F11). The Codex app-server is a child process,
+    //! so every line it writes is untrusted input. Each mutated input is read from a byte slice,
+    //! which is a BufRead, so the test also sees how far the reader advanced. A refusal is an
+    //! ordinary answer; a panic or a hang is a failure. A read must stop at the first newline (or
+    //! at the end of the input): a read that went past its line would swallow the next message.
+    //! `ICARUS_FUZZ_ITERATIONS=n` multiplies the counts. A failing input is saved to the temp
+    //! folder.
+
+    use super::*;
+    use std::fs;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::time::{Duration, Instant};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// A response with nested values, and a server request that carries a command and a path.
+    const SAMPLES: [&str; 2] = [
+        r#"{"jsonrpc":"2.0","id":3,"result":{"thread":{"id":"thr_01","name":null},"items":[1,2.5,-3e2,true,"caf\u00e9"]}}"#,
+        r#"{"jsonrpc":"2.0","method":"item/commandExecution/requestApproval","id":41,"params":{"threadId":"thr_01","itemId":"item_7","command":["git","status"],"cwd":"/work/repo"}}"#,
+    ];
+
+    /// Numbers and words that change what a JSON value means.
+    const TOKENS: [&str; 8] = [
+        "18446744073709551616",
+        "1e400",
+        "-0",
+        "null",
+        "\\u0000",
+        "\"\"",
+        "[[[[",
+        "9223372036854775807",
+    ];
+
+    fn scale(base: usize) -> usize {
+        base * std::env::var("ICARUS_FUZZ_ITERATIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    }
+
+    fn mutate(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
+        let mut out = base.to_vec();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(out.len().max(1));
+            match rng.below(10) {
+                0 if !out.is_empty() => out[at] ^= 1 << rng.below(8),
+                1 if !out.is_empty() => out[at] = rng.next() as u8,
+                2 if !out.is_empty() => {
+                    const SYNTAX: &[u8] = b"{}[]:,\"\\\n\r 0-.eE\0";
+                    out[at] = SYNTAX[rng.below(SYNTAX.len())];
+                }
+                3 if !out.is_empty() => {
+                    let width = (rng.below(12) + 1).min(out.len() - at);
+                    let token = TOKENS[rng.below(TOKENS.len())];
+                    out.splice(at..at + width, token.bytes());
+                }
+                4 => out.truncate(at),
+                5 => out.extend((0..1 + rng.below(32)).map(|_| rng.next() as u8)),
+                6 if !out.is_empty() => {
+                    let len = 1 + rng.below(out.len() - at);
+                    out.drain(at..at + len);
+                }
+                7 if !out.is_empty() => {
+                    let len = 1 + rng.below(out.len() - at);
+                    let copy = out[at..at + len].to_vec();
+                    out.splice(at..at, copy);
+                }
+                8 => out.insert(at, b'\n'),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn save(label: &str, i: usize, input: &[u8]) -> std::path::PathBuf {
+        let saved = std::env::temp_dir().join(format!(
+            "icarus-fuzz-codex-line-{}-{i}.bin",
+            label.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+        ));
+        let _ = fs::write(&saved, input);
+        saved
+    }
+
+    /// Returns how many lines the reader accepted.
+    fn fuzz(label: &str, pristine: &[u8], count: usize) -> usize {
+        let mut rng = Rng(0x51CE ^ label.len() as u64);
+        let mut accepted = 0;
+        for i in 0..count {
+            let input = if i == 0 {
+                pristine.to_vec()
+            } else {
+                mutate(&mut rng, pristine)
+            };
+            let started = Instant::now();
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let mut rest: &[u8] = &input;
+                let ok = read_message(&mut rest).is_ok();
+                (ok, input.len() - rest.len())
+            }));
+            let took = started.elapsed();
+            if outcome.is_err() || took > Duration::from_secs(2) {
+                let saved = save(label, i, &input);
+                panic!(
+                    "{label}: {} at iteration {i}, input saved to {}",
+                    if outcome.is_err() { "panic" } else { "hang" },
+                    saved.display()
+                );
+            }
+            let (ok, consumed) = outcome.unwrap_or((false, 0));
+            let input_end = input
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(input.len(), |p| p + 1);
+            if consumed != input_end {
+                let saved = save(label, i, &input);
+                panic!(
+                    "{label}: the reader took {consumed} bytes at iteration {i}, its line is {input_end} bytes; input saved to {}",
+                    saved.display()
+                );
+            }
+            accepted += usize::from(ok);
+        }
+        eprintln!("[fuzz] {label}: {count} iterations, {accepted} accepted, no panic, no hang");
+        accepted
+    }
+
+    #[test]
+    fn fuzz_codex_app_server_line_parser() {
+        for (n, sample) in SAMPLES.iter().enumerate() {
+            let pristine = format!("{sample}\n").into_bytes();
+            assert!(
+                read_message(&mut &pristine[..]).is_ok(),
+                "sample {n} must read"
+            );
+            fuzz(
+                &format!("codex app-server line {n}"),
+                &pristine,
+                scale(2_000),
+            );
+        }
+        assert!(
+            read_message(&mut &b""[..]).is_err(),
+            "an empty stream is refused"
+        );
+    }
+}

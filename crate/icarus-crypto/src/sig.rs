@@ -169,3 +169,128 @@ pub fn verify(alg: Algorithm, public: &[u8], msg: &[u8], ctx: &[u8], signature: 
         Algorithm::SlhDsa128s => slh::<Sha2_128s>(public, msg, ctx, signature),
     }
 }
+
+#[cfg(test)]
+mod fuzz_key_bytes {
+    //! Seeded mutation fuzzing of `public_of` (F11). The 0.1.x key files are read with it, so
+    //! their bytes are untrusted. A key is accepted exactly when it has the length of its format
+    //! (a seed for ML-DSA, a secret key for SLH-DSA); a refusal is an ordinary answer, a panic or
+    //! a hang is a failure. `ICARUS_FUZZ_ITERATIONS=n` multiplies the counts.
+
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::time::{Duration, Instant};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    fn scale(base: usize) -> usize {
+        base * std::env::var("ICARUS_FUZZ_ITERATIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    }
+
+    fn mutate(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
+        let mut out = base.to_vec();
+        for _ in 0..1 + rng.below(3) {
+            let at = rng.below(out.len().max(1));
+            match rng.below(7) {
+                0 if !out.is_empty() => out[at] ^= 1 << rng.below(8),
+                1 if !out.is_empty() => out[at] = rng.next() as u8,
+                2 => out.truncate(at),
+                3 => out.extend((0..1 + rng.below(40)).map(|_| rng.next() as u8)),
+                4 if !out.is_empty() => {
+                    let len = 1 + rng.below(out.len() - at);
+                    out.drain(at..at + len);
+                }
+                5 if !out.is_empty() => {
+                    let len = 1 + rng.below(out.len() - at);
+                    let copy = out[at..at + len].to_vec();
+                    out.splice(at..at, copy);
+                }
+                6 if !out.is_empty() => {
+                    let end = (at + 8).min(out.len());
+                    out[at..end].fill(0);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fuzz_legacy_key_bytes_public_of() {
+        for alg in [
+            Algorithm::MlDsa65,
+            Algorithm::MlDsa87,
+            Algorithm::SlhDsa256s,
+            Algorithm::SlhDsa128s,
+        ] {
+            let key = generate(alg).expect("generate a key");
+            let pristine = key.secret.to_vec();
+            assert_eq!(
+                public_of(alg, &pristine).as_deref(),
+                Some(key.public.as_slice())
+            );
+            let mut rng = Rng(0xC0DE ^ alg.name().len() as u64);
+            let mut accepted = 0;
+            for i in 0..scale(2_000) {
+                let input = if i == 0 {
+                    pristine.clone()
+                } else {
+                    mutate(&mut rng, &pristine)
+                };
+                let started = Instant::now();
+                let outcome = catch_unwind(AssertUnwindSafe(|| public_of(alg, &input)));
+                let took = started.elapsed();
+                let fail = |what: &str| -> ! {
+                    let saved = std::env::temp_dir()
+                        .join(format!("icarus-fuzz-key-{}-{i}.bin", alg.name()));
+                    let _ = std::fs::write(&saved, &input);
+                    panic!(
+                        "{} {what} at iteration {i}, input saved to {}",
+                        alg.name(),
+                        saved.display()
+                    )
+                };
+                if outcome.is_err() {
+                    fail("panic");
+                }
+                if took > Duration::from_secs(2) {
+                    fail("hang");
+                }
+                let same_format = input.len() == pristine.len();
+                match outcome.expect("no panic") {
+                    Some(public) => {
+                        accepted += 1;
+                        if !same_format || public.len() != key.public.len() {
+                            fail("wrong acceptance (a key of another length)");
+                        }
+                    }
+                    None => {
+                        if same_format {
+                            fail("wrong refusal (a key of the right length)");
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "[fuzz] legacy key {}: {} iterations, {accepted} accepted, no panic, no hang",
+                alg.name(),
+                scale(2_000)
+            );
+        }
+    }
+}

@@ -229,7 +229,7 @@ fn remove_store(data_root: &Path, tenant: &str, keys: &KeyLocation) -> Result<bo
             return Err(Error::Invalid(format!(
                 "{} is a link: nothing was removed",
                 dir.display()
-            )))
+            )));
         }
         Ok(meta) if meta.is_dir() => {
             fs::remove_dir_all(&dir)?;
@@ -240,7 +240,7 @@ fn remove_store(data_root: &Path, tenant: &str, keys: &KeyLocation) -> Result<bo
             return Err(Error::Invalid(format!(
                 "{} is not a store folder: nothing was removed",
                 dir.display()
-            )))
+            )));
         }
         Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
@@ -436,4 +436,113 @@ fn write_plaintext(out: &Path, header: &Value, rows: &[Value]) -> Result<()> {
         let _ = fs::remove_file(&part);
     }
     written
+}
+
+#[cfg(test)]
+mod fuzz_erase_record {
+    //! Seeded mutation fuzzing of the erasure record decoder (F11). A record is mutated as bytes;
+    //! a refusal is an ordinary answer, a panic or a hang is a failure. Whatever decodes must
+    //! encode back to the same bytes, so the record kept is the one on disk.
+    //! `ICARUS_FUZZ_ITERATIONS=n` multiplies the count.
+
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::time::{Duration, Instant};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    fn mutate(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
+        let mut out = base.to_vec();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(out.len().max(1));
+            match rng.below(8) {
+                0 if !out.is_empty() => out[at] ^= 1 << rng.below(8),
+                1 if !out.is_empty() => out[at] = rng.next() as u8,
+                2 if !out.is_empty() => {
+                    // A length prefix is four bytes: set one to a claimed size.
+                    let claim = [0u32, 1, 0xff, 0x7fff_ffff, u32::MAX][rng.below(5)];
+                    for (n, slot) in out.iter_mut().skip(at).take(4).enumerate() {
+                        *slot = claim.to_le_bytes()[n];
+                    }
+                }
+                3 => out.truncate(at),
+                4 => out.extend((0..1 + rng.below(32)).map(|_| rng.next() as u8)),
+                5 if !out.is_empty() => {
+                    let len = 1 + rng.below(out.len() - at);
+                    out.drain(at..at + len);
+                }
+                6 if !out.is_empty() => {
+                    let len = 1 + rng.below(out.len() - at);
+                    let copy = out[at..at + len].to_vec();
+                    out.splice(at..at, copy);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fuzz_erasure_record_decode() {
+        let pristine = encode(&Record {
+            tenant: "acme-corp".into(),
+            store: [7; 16],
+            epoch: 42,
+            head: [9; 48],
+            at: 1_800_000_000,
+        });
+        assert!(decode(&pristine).is_some(), "the pristine record decodes");
+        let mut rng = Rng(0xE7A5E);
+        let count = 2_000
+            * std::env::var("ICARUS_FUZZ_ITERATIONS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+        let mut accepted = 0;
+        for i in 0..count {
+            let input = if i == 0 {
+                pristine.clone()
+            } else {
+                mutate(&mut rng, &pristine)
+            };
+            let started = Instant::now();
+            let outcome = catch_unwind(AssertUnwindSafe(|| decode(&input).map(|r| encode(&r))));
+            let took = started.elapsed();
+            let fail = |what: &str| -> ! {
+                let saved = std::env::temp_dir().join(format!("icarus-fuzz-erase-{i}.bin"));
+                let _ = std::fs::write(&saved, &input);
+                panic!(
+                    "erasure record {what} at iteration {i}, input saved to {}",
+                    saved.display()
+                )
+            };
+            if outcome.is_err() {
+                fail("panic");
+            }
+            if took > Duration::from_secs(2) {
+                fail("hang");
+            }
+            if let Ok(Some(encoded)) = outcome {
+                accepted += 1;
+                if encoded != input {
+                    fail("wrong acceptance (it decodes to other bytes)");
+                }
+            }
+        }
+        eprintln!(
+            "[fuzz] erasure record: {count} iterations, {accepted} accepted, no panic, no hang"
+        );
+    }
 }
