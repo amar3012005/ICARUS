@@ -270,16 +270,39 @@ Raw lines:
 [f11] signed inserts over 30 ms (index:ms): 155 (run 1), 157 (run 2)
 ```
 
+Re-run on `19e6766` (the code of `90aa4ef`; the machine line of `run_f11.sh` prints `commit: 19e6766`),
+two runs made for this check:
+
+| SPEC target | Run A | Run B | Verdict |
+|---|---:|---:|---|
+| insert p95 with signing and encryption <= 15 ms | 8.059 ms | 8.106 ms | met in both |
+| recall p50 <= 1.20 x plain | 1.0396 | 0.9889 | met in both |
+| open <= 2 s, excluding passphrase derivation | 98.5 ms | 99.0 ms | met (store open; the graph is not loaded) |
+
+Raw lines (`signed_encrypted_verify_all_ok` true in both):
+
+```
+{"records":10000,"dim":1024,"queries":200,"rounds":3,"top_k":10,"plain":{"insert_ms_p50":0.005,"insert_ms_p95":0.008,"insert_ms_max":3.086,"recall_ms_p50":6.8126,"recall_ms_p95":7.4425,"recall_samples":600,"open_ms_p50":0.2,"open_samples":3},"signed_encrypted":{"insert_ms_p50":6.262,"insert_ms_p95":8.059,"insert_ms_max":258.120,"recall_ms_p50":7.0825,"recall_ms_p95":7.7855,"recall_samples":600,"open_ms_p50":98.5,"open_samples":3},"signed_encrypted_verify_all_ok":true,"passphrase_derivation_ms":106.0,"passphrase_store_open_ms_p50":93.2,"recall_p50_ratio":1.0396,"insert_p95_ms":8.059}
+{"records":10000,"dim":1024,"queries":200,"rounds":3,"top_k":10,"plain":{"insert_ms_p50":0.005,"insert_ms_p95":0.009,"insert_ms_max":2.625,"recall_ms_p50":7.3581,"recall_ms_p95":7.5489,"recall_samples":600,"open_ms_p50":0.2,"open_samples":3},"signed_encrypted":{"insert_ms_p50":6.458,"insert_ms_p95":8.106,"insert_ms_max":258.661,"recall_ms_p50":7.2762,"recall_ms_p95":7.4313,"recall_samples":600,"open_ms_p50":99.0,"open_samples":3},"signed_encrypted_verify_all_ok":true,"passphrase_derivation_ms":104.6,"passphrase_store_open_ms_p50":93.0,"recall_p50_ratio":0.9889,"insert_p95_ms":8.106}
+```
+
 The slow inserts are the checkpoints (records 1024, 2048, and so on, at 249 to 255 ms); the p95 is set by the fsync-bound commits. A loaded run was not repeated, so the 62.46 ms loaded miss of the first run is not re-measured here.
 
 ### Cost of the new loader (not in the benchmark above)
 
-The benchmark's reopen calls `SignedShard::open` and does not call `enable_hnsw`, so its open time does not include the graph. A temporary timing test (not committed) on 10,000 vectors of 1024 dimensions measured: graph build 15.3 s, `save_to_buffer` 40.6 ms (41 MB), `load_from_buffer` (validate and rebuild the graph) 14.4 s. A store whose graph is enabled therefore pays about 14 s on this machine at this size. The spec target "open at most 2 s" is met only for the store open, not for the open with its graph. This is the price of not handing file bytes to usearch; it is open work, see SECURITY.md.
+The benchmark's reopen calls `SignedShard::open` and does not call `enable_hnsw`, so its open time does not include the graph. `examples/f11_rebuild_cost.rs` was a temporary measurement and is not committed. On 10,000 vectors of 1024 dimensions, this Mac, release build:
+
+| Vectors | Graph build (add) | `save_to_buffer` | `load_from_buffer` (validate and rebuild) |
+|---|---:|---:|---:|
+| 64 clusters, noise 0.15, normalised (the benchmark's kind) | 13.49 s | not timed | 13.48 s |
+| uniform random in [-1, 1] | 53.47 s | 41.0 ms, 41 MB | 53.54 s |
+
+A store whose graph is enabled pays this at the first `enable_hnsw`, not at open. The spec target "open at most 2 s" is met for the store open (99 ms), not for an open that also enables the graph. This is the price of not handing file bytes to usearch; see SECURITY.md.
 
 ### Still not proven or not done
 
 - Real embeddings, the real bge-m3 corpus and the recall quality of the signed path: the vectors are synthetic.
 - Linux x64 and Windows timings after the change; only this Mac was measured.
-- Graph load on open: about 14 s at 10,000 x 1024 (above). Options not taken: parallel rebuild (changes the graph shape and the latency, as recorded in this file for parallel build), a smaller `efc` (costs recall), or a verified usearch format (none exists).
+- Graph rebuild when the graph is enabled: 13.5 s (clustered) to 53.5 s (uniform random) at 10,000 x 1024 (above). Options not taken: parallel rebuild (changes the graph shape and the latency, as recorded in this file for parallel build), a smaller `efc` (costs recall), or a verified usearch format (none exists).
 - Fuzzing of the Harness files (`icarus-harness`), and of the `.edg` and `.vec` files of an encrypted store beyond the store-level pass: not done in this pass.
 - The replay helper `replay_saved_index` stays ignored; it is a debugging aid.
