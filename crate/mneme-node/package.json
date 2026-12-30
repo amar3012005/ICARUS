@@ -1,6 +1,6 @@
 {
   "name": "singulance-amr",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "SINGULANCE AMR \u2014 a memory filesystem for AI agents. Per-tenant mmap'd vector + temporal + graph store in the .amr format. Drop-in for Qdrant.",
   "main": "index.js",
   "types": "index.d.ts",
@@ -37,13 +37,12 @@
   "napi": {
     "name": "singulance-amr",
     "triples": {
-      "defaults": true,
+      "defaults": false,
       "additional": [
         "aarch64-apple-darwin",
         "x86_64-apple-darwin",
         "x86_64-unknown-linux-gnu",
-        "aarch64-unknown-linux-gnu",
-        "x86_64-pc-windows-msvc"
+        "aarch64-unknown-linux-gnu"
       ]
     }
   },

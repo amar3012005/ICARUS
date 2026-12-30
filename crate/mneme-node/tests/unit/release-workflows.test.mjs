@@ -79,13 +79,18 @@ test('REGRESSION: compiled graph storage embeds SQL.js WASM instead of retaining
   }
 });
 
-test('REGRESSION: CLI releases publish and cold-verify a real Windows executable', () => {
+test('REGRESSION: CLI 0.4.0 ships no Windows executable, and install.ps1 says so instead of downloading one', () => {
   const release = workflow('release-cli.yml');
   const installer = readFileSync(join(ROOT, 'install.ps1'), 'utf8');
-  assert.match(release, /host: windows-latest\s+target: x86_64-pc-windows-msvc\s+asset: icarus-win32-x64\.exe/);
-  assert.match(release, /cold-windows:/);
-  assert.match(release, /Get-FileHash -LiteralPath 'cold-icarus\.exe' -Algorithm SHA256/);
+  // Owner decision for 0.4.0: Linux and macOS now, Windows later. The release workflow must not
+  // require a Windows build, and no cold-verify job may expect one.
+  assert.doesNotMatch(release, /windows-latest/);
+  assert.doesNotMatch(release, /cold-windows:/);
+  assert.doesNotMatch(release, /icarus-win32-x64/);
+  // install.ps1 still names the asset, so a missing one gets an explicit message on a 404.
   assert.match(installer, /\$Asset = 'icarus-win32-x64\.exe'/);
+  assert.match(installer, /if \(\$Code -eq 404\)/);
+  assert.match(installer, /ICARUS 0\.4\.0 ships Linux and macOS only/);
   assert.match(installer, /Get-FileHash -LiteralPath \$Candidate -Algorithm SHA256/);
   assert.match(installer, /Move-Item -LiteralPath \$Candidate -Destination \$Target -Force/);
 });

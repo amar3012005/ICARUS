@@ -152,7 +152,7 @@ async function rawHealth(port, token) {
   return withConnection(async (agent) => (await identify(agent, port, token)).hello);
 }
 
-/** A daemon from before 0.2.0 cannot prove itself. Show it the token once to stop it, then
+/** A daemon from before 0.4.0 cannot prove itself. Show it the token once to stop it, then
  * replace the token, so that whatever saw it has nothing. */
 async function retireUnproven(port, token) {
   const headers = { 'x-icarus-daemon-token': token };

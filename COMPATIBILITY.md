@@ -32,12 +32,12 @@ One directory per tenant under `<dataRoot>/<org>/`. Observed file set:
 | `shard.mnsw` | `crate/mnsw-index` | Serialized usearch HNSW graph, built lazily. |
 | `shard.lock` | `crate/mseg` | Empty; an `flock(LOCK_EX\|LOCK_NB)` on its descriptor is the lock. |
 | `audit.jsonl` | Node layer | Append-only SLH-DSA-signed audit log. Present once HIVEMIND is connected. |
-| `shard.ledger` | `crate/icarus-ledger` | Since 0.2.0: store id, tenant and one signed entry (ML-DSA) per record version. |
-| `shard.wal` | `crate/icarus-ledger` | Since 0.2.0: write log. It is replayed when the store is opened; do not delete it. |
-| `audit.log` | `crate/icarus-ledger` | Since 0.2.0: one signed, chained entry per committed write. A store without it does not verify. |
-| `audit.checkpoints` | `crate/icarus-ledger` | Since 0.2.0: SLH-DSA signatures over the head of `audit.log`. |
-| `shard.compaction` | `crate/mseg` | Since 0.2.0: journal of a committed compaction, there only until it is finished. With `shard.txt.next` and `shard.edg.next`, do not delete it: the next open finishes the work. |
-| `migration.pending` | `crate/icarus-ledger` | Since 0.2.0: there only while `icarus migrate store` has not finished. Run it again to finish. |
+| `shard.ledger` | `crate/icarus-ledger` | Since 0.4.0: store id, tenant and one signed entry (ML-DSA) per record version. |
+| `shard.wal` | `crate/icarus-ledger` | Since 0.4.0: write log. It is replayed when the store is opened; do not delete it. |
+| `audit.log` | `crate/icarus-ledger` | Since 0.4.0: one signed, chained entry per committed write. A store without it does not verify. |
+| `audit.checkpoints` | `crate/icarus-ledger` | Since 0.4.0: SLH-DSA signatures over the head of `audit.log`. |
+| `shard.compaction` | `crate/mseg` | Since 0.4.0: journal of a committed compaction, there only until it is finished. With `shard.txt.next` and `shard.edg.next`, do not delete it: the next open finishes the work. |
+| `migration.pending` | `crate/icarus-ledger` | Since 0.4.0: there only while `icarus migrate store` has not finished. Run it again to finish. |
 | `signatures.jsonl` | Node layer | 0.1.x only: per-slot ML-DSA-65 signatures over slot and text. Read by the migration, never written. |
 
 Notes that are part of the baseline, not incidental:
@@ -118,7 +118,7 @@ Recorded so they are not mistaken for later regressions:
 - `chunk()` splits on **word** count, not characters, and discards any resulting piece of 20
   characters or fewer. A very short `save`/`ingest` can therefore report success while storing
   nothing. Pinned by test and tracked for a fix.
-- `icarus-linux-arm64` and `icarus-win32-x64` prebuilt binaries do not exist; `install.sh`
-  requests them, gets a 404, and falls back to a source build. Windows additionally has no
-  shard-lock implementation (`mseg` fails loudly on non-unix rather than running unlocked).
-  Full platform coverage is Phase 8.
+- 0.4.0 has no Windows build: `icarus-win32-x64` is not built, not run and not promised. `install.ps1`
+  and `icarus update` stop with a message that names the last Windows release (v0.3.98) and change nothing;
+  `install.sh` does not request a Windows asset. Linux arm64 and macOS x64 are built for 0.4.0; see
+  `docs/RELEASE-0.4.0.md` for what was run. Full platform coverage is Phase 8.

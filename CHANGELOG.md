@@ -6,9 +6,14 @@ Notable changes to mneme / the `.amr` format. Pre-1.0: pin a commit or a publish
 The **format is frozen** — the 202-byte slot in `SPEC.md` has not changed a field since the
 RFC, and a spec-lock test enforces it. Entries below are engine, binding and tooling.
 
-## 0.2.0 - prepared 2026-12-30, not yet published
+## 0.4.0 - prepared 2026-12-30, not yet published
 
-Security release for the store format. What it changes for a user:
+Security release for the store format. It is numbered 0.4.0 for every part (CLI, npm package `singulance-amr`,
+napi crate, VERSION) because the latest published CLI is v0.3.98: a lower number would look like a downgrade to
+`icarus update`. The engine changes below were prepared under the number 0.2.0 and never published.
+
+Platforms: Linux x64, Linux arm64, macOS arm64, macOS x64. **No Windows build in 0.4.0.** The last Windows build is
+v0.3.98. What it changes for a user:
 
 - Every record is signed (ML-DSA-65) over its whole content, the time and its place in the store, before it counts as saved. Signing cannot be switched off.
 - Every tenant file of a store is encrypted at rest (AES-256-GCM-SIV, keys derived with HKDF-SHA-384). Secret keys are kept wrapped by a key-encryption key (from a passphrase, the OS keychain or a key file), never in the clear.

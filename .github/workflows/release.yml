@@ -1,8 +1,8 @@
 # Build prebuilt native binaries for every platform and publish singulance-amr (+ per-platform
 # sub-packages) to npm on an engine-vX.Y.Z tag. CLI releases use the separate vX.Y.Z namespace,
 # so a CLI maintenance release can never accidentally republish the independent npm package.
-# `npm install singulance-amr` works on mac/linux/win
-# with zero toolchain. Standard napi-rs multi-platform flow.
+# `npm install singulance-amr` works on macOS and Linux (x64, arm64)
+# with zero toolchain. Windows is not built for 0.4.0. Standard napi-rs multi-platform flow.
 name: release
 
 on:
@@ -32,8 +32,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - host: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-          - host: windows-latest
-            target: x86_64-pc-windows-msvc
     name: build-${{ matrix.target }}
     runs-on: ${{ matrix.host }}
     steps:

@@ -8,7 +8,7 @@ that will run the ICARUS server. The person who runs the server chooses the answ
 Set up an ICARUS memory server on this machine. ICARUS is open source and self-hosted: there is no
 hosted service to sign up for. Work in steps, and stop to ask me at each marked decision.
 
-1. Check the CLI: run `icarus --version`. It must print 0.2.0 or later. If `icarus` is missing, install it
+1. Check the CLI: run `icarus --version`. It must print 0.4.0 or later. If `icarus` is missing, install it
    with the installer from the README, then open a new terminal. Do not install from any other source.
 2. Keys: if `icarus key show` says there are no keys, ask me which key source to use (keychain,
    keyfile or passphrase; the README table explains each). Then run `icarus init` with my choice.

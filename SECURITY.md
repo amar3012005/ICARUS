@@ -206,7 +206,7 @@ write, which can be some way back from the end, is written again from the write 
 the same, and no message is shown. The audit checkpoint file is never appended to: it is written whole and renamed into place, so
 any byte in it that does not read is reported as tampering.
 
-Builds before 0.2.0 moved the record offsets first. If one was stopped, it left `shard.txt.compact`
+Builds before 0.4.0 moved the record offsets first. If one was stopped, it left `shard.txt.compact`
 or `shard.edg.compact`, and this version refuses to open the store and changes nothing. Do not run
 the old `compact` again: it overwrites that file, which may hold the only good copy. Copy the whole
 folder, then restore it from a backup. Without one, text written to the new offsets is in

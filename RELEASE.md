@@ -17,7 +17,7 @@ git push pub mneme-standalone:main
 ```
 
 After extraction, `.github/workflows/release.yml` (already in this folder) becomes active —
-it builds prebuilt `.node` binaries for macOS (arm64/x64), Linux (x64/arm64), and Windows (x64),
+it builds prebuilt `.node` binaries for macOS (arm64/x64) and Linux (x64/arm64),
 and publishes to npm on a `vX.Y.Z` tag.
 
 ## 2. CI secrets **(needs your account)**

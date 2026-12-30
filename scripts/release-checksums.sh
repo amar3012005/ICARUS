@@ -14,7 +14,8 @@
 # Until that key file is committed, `check` reports the release as unsigned and fails.
 set -eu
 
-ASSETS="icarus-darwin-arm64 icarus-darwin-x64 icarus-linux-x64 icarus-linux-arm64 icarus-win32-x64.exe"
+# Linux and macOS only for 0.4.0. Windows is not built or promised in this release.
+ASSETS="icarus-darwin-arm64 icarus-darwin-x64 icarus-linux-x64 icarus-linux-arm64"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PUBKEY="$ROOT/release/icarus-release.pub"
 
@@ -37,7 +38,7 @@ missing=""
 for a in $ASSETS; do [ -f "$DIST/$a" ] || missing="$missing $a"; done
 if [ -n "$missing" ]; then
   echo "missing assets:$missing" >&2
-  echo "a release needs all five; build the missing ones first (see docs/RELEASE-0.2.0.md)" >&2
+  echo "a release needs all four; build the missing ones first (see docs/RELEASE-0.4.0.md)" >&2
   exit 1
 fi
 

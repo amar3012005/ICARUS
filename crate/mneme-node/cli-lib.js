@@ -2468,7 +2468,7 @@ function richOrgStats(org, cfg, opts = {}) {
 // unrelated to the CLI's own release cadence). No build step reads this from git automatically;
 // it's a plain literal that has to be kept in sync by hand when cutting a release, same as any
 // CLI without a build-time version-stamping step.
-const ICARUS_VERSION = '0.2.0';
+const ICARUS_VERSION = '0.4.0';
 
 // Maps to install.sh's own binary_asset_name() — same asset-naming convention
 // (icarus-<os>-<arch>), so /update fetches exactly what install.sh would fetch fresh.
@@ -2629,6 +2629,7 @@ async function performSelfUpdate(onProgress, { restartTui = false } = {}) {
   if (!asset) throw new Error(`no prebuilt binary for ${process.platform}/${process.arch} — update from source: https://github.com/amar3012005/ICARUS`);
   const url = `https://github.com/amar3012005/ICARUS/releases/latest/download/${asset}`;
   const [res, checksumRes] = await Promise.all([fetch(url), fetch(`${url}.sha256`)]);
+  if (!res.ok && process.platform === 'win32' && res.status === 404) throw new Error(`the latest release has no Windows build (${asset}). ICARUS 0.4.0 ships Linux and macOS only; your install is kept. The last published Windows build is v0.3.98: https://github.com/amar3012005/ICARUS/releases/tag/v0.3.98`);
   if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
   if (!checksumRes.ok) throw new Error(`release checksum download failed: HTTP ${checksumRes.status}`);
   const [buf, checksumText] = await Promise.all([readReleaseAsset(res, onProgress), checksumRes.text()]);

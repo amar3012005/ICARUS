@@ -72,8 +72,9 @@ vector service, a relational store, and a graph database.
 
 ### 01 — Install the agent CLI
 
-CLI **v0.3.98** is available as one self-contained binary on macOS Apple Silicon/Intel, Linux
-x64/ARM64, and native Windows x64. No Node.js or Rust toolchain is needed on those platforms.
+CLI **0.4.0** (publish pending) is one self-contained binary on macOS Apple Silicon/Intel and Linux
+x64/ARM64. No Node.js or Rust toolchain is needed on those platforms. There is no Windows build in 0.4.0;
+the last Windows build is v0.3.98.
 
 **macOS / Linux / WSL:**
 
@@ -81,15 +82,11 @@ x64/ARM64, and native Windows x64. No Node.js or Rust toolchain is needed on tho
 curl -fsSL https://raw.githubusercontent.com/amar3012005/ICARUS/main/install.sh | bash
 ```
 
-**Native Windows PowerShell:**
+**Windows:** ICARUS 0.4.0 has no Windows build. `install.ps1` stops with a message and changes nothing.
+The last Windows build is v0.3.98.
 
-```powershell
-irm https://raw.githubusercontent.com/amar3012005/ICARUS/main/install.ps1 | iex
-```
-
-The POSIX installer guides you through optional setup. The Windows installer installs the binary;
-run `icarus setup` afterward for guided setup. Open a new terminal after installation, or on macOS/Linux
-make the command available in your current terminal with:
+The POSIX installer guides you through optional setup. Open a new terminal after installation, or make
+the command available in your current terminal with:
 
 ```bash
 export PATH="$HOME/.icarus/bin:$PATH"
@@ -134,9 +131,10 @@ processes. Supported clients are Codex, Claude Code, and Cursor.
 ### Verify a downloaded release
 
 `/update` validates the release checksum before replacing its executable. For a manual download,
-verify the checksum. For v0.3.60 to v0.3.98 the build provenance is also available. For 0.2.0 the
-provenance attestation exists only once the GitHub release workflow has run for it; until then check
-the maintainer's signature on `SHA256SUMS` (see `scripts/release-checksums.sh`):
+verify the checksum. For 0.4.0 there is no provenance attestation: the GitHub release workflow does not run
+for it. The maintainer's signature on `SHA256SUMS` (see `scripts/release-checksums.sh`) is checked by hand.
+`install.sh` and `icarus update` check only the SHA-256 sidecar of the same release, not that signature.
+The commands below are for v0.3.60 to v0.3.98:
 
 ```bash
 shasum -a 256 -c icarus-darwin-arm64.sha256
@@ -193,14 +191,14 @@ icarus update
 
 Restart coding-agent sessions after an update so their MCP process uses the new binary. The
 standalone CLI and the `singulance-amr` npm engine have independent releases; the npm package is
-an integration library, not the v0.3.98 CLI installer.
+an integration library, not the CLI installer.
 
 ICARUS provides a single MCP second-brain toolkit: `icarus({action:"discover",args:{query:"coding"}})` finds operations, `describe` returns one schema, and the chosen action accepts familiar memory/coding arguments inside `args`. Older binaries retain individual tools until upgraded. Local memory works without an embedding model. See the [toolkit guide](docs/MCP_TOOLKIT.md) and [main agent skill](skills/icarus-agent-memory/SKILL.md); coding and history guidance load only when needed.
 
 ## The performance profile
 
 Real `bge-m3` embeddings compared with Qdrant 1.18.2. These figures were measured on the engine before
-signing and encryption (CLI v0.3.x); the measured figures for 0.2.0, with signing and encryption on, are in
+signing and encryption (CLI v0.3.x); the measured figures for 0.4.0, with signing and encryption on, are in
 [`BENCHMARKS.md`](./BENCHMARKS.md). Every number has a reproduction path—see
 [`BENCHMARKS.md`](./BENCHMARKS.md) for machine details, methodology, and limitations.
 
@@ -215,7 +213,7 @@ signing and encryption (CLI v0.3.x); the measured figures for 0.2.0, with signin
 
 ## Post-quantum security
 
-> Signing, keys and the audit log are in CLI 0.2.0 (prepared, not yet published). The released CLI v0.3.98 does not include them.
+> Signing, keys and the audit log are in CLI 0.4.0 (prepared, not yet published). The last published CLI, v0.3.98, does not include them.
 
 Every memory ICARUS writes is signed by default, in every install — not a toggle, not a paid tier. ICARUS has no hosted server: the server is one you run yourself with `icarus server`. Full design and numbers: [singulancelabs.com/research/post-quantum-cryptography](https://singulancelabs.com/research/post-quantum-cryptography).
 

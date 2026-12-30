@@ -966,7 +966,7 @@ async function cmdStatus(_flags, cfg) {
   console.log(rule());
   console.log(`${c.dim(glyphs.accentBar)} Developer  ${cfg.developer?.signedIn ? c.success('credential stored') : c.dim('not signed in (optional)')}`);
   console.log(`${c.dim(glyphs.accentBar)} HIVEMIND   ${s.hivemindConnected ? c.success('connected') : c.dim('not connected')}`);
-  const ignored = cfg.signing?.disabled ? c.dim(' (signing.disabled in config is ignored since 0.2.0)') : '';
+  const ignored = cfg.signing?.disabled ? c.dim(' (signing.disabled in config is ignored since 0.4.0)') : '';
   console.log(`${c.dim(glyphs.accentBar)} Signing    ${keys.exists() ? c.success('ML-DSA (FIPS 204), every write is signed') + ignored : c.dim('no keys yet, so nothing can be saved. Run: icarus init')}`);
   console.log(`${c.dim(glyphs.accentBar)} Audit      ${c.success('every write is logged and signed, SLH-DSA (FIPS 205) checkpoints')} ${c.dim('— icarus audit verify')}`);
   if (!s.shards.length) return console.log(c.dim(`\nno shards yet — run: ${c.command('icarus ingest <dir> --org <name>')}`));

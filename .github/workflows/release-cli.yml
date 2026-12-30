@@ -90,9 +90,6 @@ jobs:
           - host: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: icarus-linux-arm64
-          - host: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset: icarus-win32-x64.exe
     name: build-${{ matrix.asset }}
     runs-on: ${{ matrix.host }}
     steps:
@@ -270,8 +267,7 @@ jobs:
             icarus-darwin-arm64 icarus-darwin-arm64.spdx.json \
             icarus-darwin-x64 icarus-darwin-x64.spdx.json \
             icarus-linux-x64 icarus-linux-x64.spdx.json \
-            icarus-linux-arm64 icarus-linux-arm64.spdx.json \
-            icarus-win32-x64.exe icarus-win32-x64.exe.spdx.json; do
+            icarus-linux-arm64 icarus-linux-arm64.spdx.json; do
             echo "$NAMES" | grep -qx "$want" || { echo "::error::missing asset $want"; exit 1; }
           done
 
@@ -312,36 +308,6 @@ jobs:
           echo "latest=$LATEST expected=${{ needs.verify-version.outputs.tag }}"
           [ "$LATEST" = "${{ needs.verify-version.outputs.tag }}" ] \
             || { echo "::error::releases/latest is $LATEST, not ${{ needs.verify-version.outputs.tag }}"; exit 1; }
-
-  # Windows cannot execute a Linux cold-download probe. Verify the exact published Windows
-  # bytes on the host platform, including the same `--version` command install.ps1 executes.
-  cold-windows:
-    needs: [verify-version, publish]
-    runs-on: windows-latest
-    steps:
-      - name: Cold-download and verify the published Windows asset
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = '${{ needs.verify-version.outputs.tag }}'
-          $repo = '${{ github.repository }}'
-          $asset = 'icarus-win32-x64.exe'
-          $base = "https://github.com/$repo/releases/download/$tag/$asset"
-          Invoke-WebRequest -Uri $base -OutFile 'cold-icarus.exe'
-          # Persist the sidecar before parsing. Invoke-WebRequest's Content representation
-          # differs across PowerShell hosts; raw file bytes are exactly what users receive.
-          Invoke-WebRequest -Uri "$base.sha256" -OutFile 'cold-icarus.exe.sha256'
-          $sidecar = (Get-Content -LiteralPath 'cold-icarus.exe.sha256' -Raw).Trim()
-          $match = [regex]::Match($sidecar, '^([a-fA-F0-9]{64})\s+\*?icarus-win32-x64\.exe\s*$')
-          if (-not $match.Success) { throw 'Windows checksum sidecar does not bind exactly one expected asset' }
-          $expected = $match.Groups[1].Value.ToLowerInvariant()
-          $actual = (Get-FileHash -LiteralPath 'cold-icarus.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "cold Windows download hash mismatch: expected $expected got $actual" }
-          $version = & .\cold-icarus.exe --version
-          if ($LASTEXITCODE -ne 0 -or $version -ne '${{ needs.verify-version.outputs.version }}') {
-            throw "cold Windows binary reports '$version'"
-          }
-          Write-Host "cold Windows download verified: $version"
 
   cold-linux-arm:
     needs: [verify-version, publish]

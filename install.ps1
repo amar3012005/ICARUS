@@ -76,6 +76,16 @@ if ($ReleaseTag -eq 'latest') {
 $ChecksumUrl = "$Url.sha256"
 Write-Info "Downloading verified release artifact ($Asset)."
 try {
+  try {
+    Invoke-WebRequest -Uri $Url -Method Head -UseBasicParsing | Out-Null
+  } catch {
+    $Code = $null
+    if ($_.Exception.Response) { $Code = [int]$_.Exception.Response.StatusCode }
+    if ($Code -eq 404) {
+      Fail "release $ReleaseTag has no Windows build ($Asset). ICARUS 0.4.0 ships Linux and macOS only, so nothing was installed or changed. The last published Windows build is v0.3.98: $Repository/releases/download/v0.3.98/$Asset (it is not checked by this installer)."
+    }
+    throw
+  }
   Invoke-WebRequest -Uri $Url -OutFile $Candidate
   $ChecksumFile = "$Candidate.sha256"
   Invoke-WebRequest -Uri $ChecksumUrl -OutFile $ChecksumFile

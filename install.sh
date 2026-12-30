@@ -167,7 +167,7 @@ binary_asset_name() {
     Linux)  os="linux" ;;
     Darwin) os="darwin" ;;
     MINGW*|MSYS*|CYGWIN*)
-      die "Windows shell detected. Use PowerShell: irm https://raw.githubusercontent.com/amar3012005/ICARUS/main/install.ps1 | iex"
+      die "Windows shell detected. ICARUS 0.4.0 has no Windows build (Linux and macOS only). install.ps1 says so and points to the last Windows release; nothing was installed."
       ;;
     *) return 1 ;; # Windows/other: no prebuilt binary yet, fall back to source build
   esac

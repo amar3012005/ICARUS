@@ -1,6 +1,6 @@
 // The published package must contain every file its entry points load. A file missing from
 // package.json "files" installs fine and then fails at the first command (this happened with
-// theme.js, tui.js, harness.js and wasm-assets.bun.mjs before 0.2.0).
+// theme.js, tui.js, harness.js and wasm-assets.bun.mjs before 0.4.0).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
