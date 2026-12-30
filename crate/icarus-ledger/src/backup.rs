@@ -275,7 +275,7 @@ fn header(file: &mut File) -> Result<([u8; 16], String, u64)> {
 }
 
 /// Check every byte of a backup, writing the files below `into` when it is given.
-fn read(path: &Path, data_key: &[u8], tenant: &str, into: Option<&Path>) -> Result<()> {
+pub(crate) fn read(path: &Path, data_key: &[u8], tenant: &str, into: Option<&Path>) -> Result<()> {
     let mut file = File::open(path)?;
     let (id, named, start) = header(&mut file)?;
     if named != tenant {

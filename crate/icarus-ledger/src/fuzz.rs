@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use icarus_crypto::vault::{self, Credentials, NewSource, Vault};
 use mseg::{Filter, MemoryInput};
 
-use crate::{anchor::Anchor, audit, files, AnchorPlace, KeyLocation, Record, SignedShard};
+use crate::{anchor::Anchor, audit, backup, files, AnchorPlace, KeyLocation, Record, SignedShard};
 
 /// xorshift64*: the same mutations on every run.
 pub(crate) struct Rng(pub u64);
@@ -471,4 +471,39 @@ fn an_empty_anchor_file_is_damaged_not_absent() {
         matches!(slot.read(), Ok(None)),
         "a removed anchor is no anchor"
     );
+}
+
+/// The encrypted backup (F11): every byte of a backup file is read by `backup::read`, which
+/// checks the header, the trailer, the sealed manifest and every sealed chunk before it writes
+/// anything. A changed backup must be refused with an error, never a panic, a hang or a fault.
+#[test]
+fn fuzz_encrypted_backup_file() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let store = root.path().join("store");
+    fs::create_dir_all(store.join("sub")).expect("mkdir");
+    fs::write(store.join("a.bin"), vec![7u8; 5000]).expect("write");
+    fs::write(store.join("sub").join("b.txt"), b"hello backup").expect("write");
+    let key = [9u8; 32];
+    let made = backup::create(&store, TENANT, &key, &|name| name == backup::DIR).expect("backup");
+    let seed = fs::read(&made).expect("the backup file");
+    backup::read(&made, &key, TENANT, None).expect("the seed backup reads back");
+    let work = root.path().join("work.icbak");
+    let n = iterations(20_000);
+    let run = fuzz_bytes(
+        "encrypted backup",
+        std::slice::from_ref(&seed),
+        n,
+        0xF1,
+        |b| {
+            fs::write(&work, b).expect("write mutated backup");
+            let accepted = backup::read(&work, &key, TENANT, None).is_ok();
+            // Only the backup that was made may read back: a changed byte that is accepted is a hole.
+            assert!(
+                !accepted || b == seed.as_slice(),
+                "a changed backup was accepted"
+            );
+            accepted
+        },
+    );
+    report(&[run]);
 }
