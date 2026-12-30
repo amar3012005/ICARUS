@@ -800,9 +800,8 @@ impl Segment {
                 self.dim,
             )),
             Store::Sealed(_) => None,
-            // A plain store's saved graph is not loaded: nothing authenticates that file, and
-            // usearch trusts a graph it loads, so a crafted one can crash the next search (F11).
-            // The graph is rebuilt from the records instead.
+            // A plain store's saved graph is not loaded: nothing authenticates that file. The graph is
+            // rebuilt from the records instead (F11). A saved .mnsw holds vectors, never usearch's graph.
             Store::Files(_) => None,
         };
         match saved {

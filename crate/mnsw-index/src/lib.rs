@@ -4,14 +4,21 @@
 //! `usearch label == mneme slot id` and a save/load lifecycle for the `.mnsw` file. The
 //! append-only `.mseg` write path stays physically separate (SPEC §6.1/§6.2): callers add
 //! to this index from a *background* indexer, never inline on insert.
+//!
+//! F11: the file holds the slot vectors, not the usearch graph. usearch's loader is not hardened
+//! against damaged or crafted input (a crafted graph with a valid digest crashed `search` with
+//! SIGSEGV), so a saved index is loaded by validating every entry here and then rebuilding the
+//! graph with `add`. usearch never reads bytes that came from a file.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use sha2::{Digest, Sha384};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
-/// Magic, dimension, payload length and SHA-384 of the payload: the frame of a saved index.
-const FRAME_MAGIC: &[u8; 8] = b"MNSWIDX1";
+/// Magic, dimension, entry count and SHA-384 of the body: the frame of a saved index.
+const FRAME_MAGIC: &[u8; 8] = b"MNSWIDX2";
 const FRAME_HEADER_LEN: usize = 8 + 4 + 8 + 48;
 
 /// Errors from the HNSW overlay. usearch errors are stringified (it returns its own type).
@@ -42,10 +49,12 @@ pub struct Candidate {
     pub distance: f32,
 }
 
-/// HNSW index over mneme slot vectors. `label == slot_id` (u64-widened).
+/// HNSW index over mneme slot vectors. `label == slot_id` (u64-widened). `labels` lists the slots
+/// the index holds, so that the saved file can carry their vectors.
 pub struct MnswIndex {
     index: Index,
     dim: usize,
+    labels: Mutex<BTreeSet<u32>>,
 }
 
 fn envn(key: &str, default: usize) -> usize {
@@ -102,6 +111,17 @@ fn scaled_efs(n: usize) -> usize {
     }
 }
 
+/// Bytes of one saved entry: the slot id (4, little-endian) and `dim` f32 values.
+fn entry_len(dim: usize) -> usize {
+    4 + 4 * dim
+}
+
+fn lock(labels: &Mutex<BTreeSet<u32>>) -> MutexGuard<'_, BTreeSet<u32>> {
+    labels
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl MnswIndex {
     /// Create an empty index of dimension `dim`, reserving room for `capacity` vectors.
     pub fn new(dim: usize, capacity: usize) -> Result<MnswIndex> {
@@ -112,7 +132,11 @@ impl MnswIndex {
         if std::env::var("MNEME_HNSW_EFS").is_err() {
             index.change_expansion_search(scaled_efs(capacity));
         }
-        Ok(MnswIndex { index, dim })
+        Ok(MnswIndex {
+            index,
+            dim,
+            labels: Mutex::new(BTreeSet::new()),
+        })
     }
 
     pub fn dim(&self) -> usize {
@@ -140,7 +164,9 @@ impl MnswIndex {
         }
         self.index
             .add(slot_id as u64, vector)
-            .map_err(|e| MnswError::Usearch(e.to_string()))
+            .map_err(|e| MnswError::Usearch(e.to_string()))?;
+        lock(&self.labels).insert(slot_id);
+        Ok(())
     }
 
     /// Current reserved capacity.
@@ -184,7 +210,9 @@ impl MnswIndex {
         self.index
             .remove(slot_id as u64)
             .map(|_| ())
-            .map_err(|e| MnswError::Usearch(e.to_string()))
+            .map_err(|e| MnswError::Usearch(e.to_string()))?;
+        lock(&self.labels).remove(&slot_id);
+        Ok(())
     }
 
     /// Copy the vector the index holds for `slot_id` into `out`, which must be `dim` long.
@@ -216,37 +244,48 @@ impl MnswIndex {
         std::fs::rename(&tmp, path).map_err(|e| MnswError::Usearch(e.to_string()))
     }
 
-    /// How many bytes [`MnswIndex::save_to_buffer`] writes.
+    /// How many bytes [`MnswIndex::save_to_buffer`] writes: the frame and one entry per vector.
     pub fn serialized_len(&self) -> usize {
-        FRAME_HEADER_LEN + self.index.serialized_length()
+        FRAME_HEADER_LEN + lock(&self.labels).len() * entry_len(self.dim)
     }
 
-    /// Persist the index into `out`, which must be [`MnswIndex::serialized_len`] long. The
-    /// usearch payload follows a header that names the dimension and the payload's length and
-    /// SHA-384 digest; [`MnswIndex::load_from_buffer`] checks all three before usearch sees a
-    /// byte of it.
+    /// Persist the index into `out`, which must be [`MnswIndex::serialized_len`] long. The body
+    /// holds each slot's id and vector, in id order, behind a header that names the dimension,
+    /// the entry count and the body's SHA-384 digest. [`MnswIndex::load_from_buffer`] checks all of
+    /// it, then rebuilds the graph.
     pub fn save_to_buffer(&self, out: &mut [u8]) -> Result<()> {
-        if out.len() != self.serialized_len() {
+        let labels: Vec<u32> = lock(&self.labels).iter().copied().collect();
+        let body_len = labels.len() * entry_len(self.dim);
+        if out.len() != FRAME_HEADER_LEN + body_len {
             return Err(MnswError::Usearch(format!(
                 "buffer of {} bytes for an index of {}",
                 out.len(),
-                self.serialized_len()
+                FRAME_HEADER_LEN + body_len
             )));
         }
-        let (header, payload) = out.split_at_mut(FRAME_HEADER_LEN);
-        self.index
-            .save_to_buffer(payload)
-            .map_err(|e| MnswError::Usearch(e.to_string()))?;
+        let (header, body) = out.split_at_mut(FRAME_HEADER_LEN);
+        let mut vector = vec![0f32; self.dim];
+        for (at, &label) in labels.iter().enumerate() {
+            if !self.vector_into(label, &mut vector)? {
+                return Err(MnswError::Usearch(format!("slot {label} has no vector")));
+            }
+            let entry = &mut body[at * entry_len(self.dim)..(at + 1) * entry_len(self.dim)];
+            entry[..4].copy_from_slice(&label.to_le_bytes());
+            for (n, value) in vector.iter().enumerate() {
+                entry[4 + 4 * n..8 + 4 * n].copy_from_slice(&value.to_le_bytes());
+            }
+        }
         header[..8].copy_from_slice(FRAME_MAGIC);
         header[8..12].copy_from_slice(&(self.dim as u32).to_le_bytes());
-        header[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-        header[20..FRAME_HEADER_LEN].copy_from_slice(&Sha384::digest(&*payload));
+        header[12..20].copy_from_slice(&(labels.len() as u64).to_le_bytes());
+        header[20..FRAME_HEADER_LEN].copy_from_slice(&Sha384::digest(&*body));
         Ok(())
     }
 
     /// Load an index of dimension `dim` from bytes written by [`MnswIndex::save_to_buffer`].
-    /// A buffer that is cut, altered, of another dimension or not an index at all is refused
-    /// before the usearch loader, which is not hardened against damaged input, is called.
+    /// Every check runs before anything is built: the frame (magic, dimension, length, digest),
+    /// then each entry (whole entries only, finite values, each slot once). The graph is then
+    /// built with `add`, so usearch never reads the bytes themselves (F11).
     pub fn load_from_buffer(bytes: &[u8], dim: usize) -> Result<MnswIndex> {
         let damaged = |why: &str| MnswError::Usearch(format!("the saved index is damaged: {why}"));
         if bytes.len() < FRAME_HEADER_LEN || &bytes[..8] != FRAME_MAGIC {
@@ -259,22 +298,45 @@ impl MnswIndex {
                 got: dim,
             });
         }
-        let payload = &bytes[FRAME_HEADER_LEN..];
-        let length = u64::from_le_bytes(bytes[12..20].try_into().expect("8 bytes"));
-        if length != payload.len() as u64 {
-            return Err(damaged("the length does not match"));
+        if dim == 0 {
+            return Err(damaged("no dimension"));
         }
-        if Sha384::digest(payload)[..] != bytes[20..FRAME_HEADER_LEN] {
+        let body = &bytes[FRAME_HEADER_LEN..];
+        let count = u64::from_le_bytes(bytes[12..20].try_into().expect("8 bytes"));
+        if count.checked_mul(entry_len(dim) as u64) != Some(body.len() as u64) {
+            return Err(damaged("the entry count does not match the length"));
+        }
+        if Sha384::digest(body)[..] != bytes[20..FRAME_HEADER_LEN] {
             return Err(damaged("the digest does not match"));
         }
-        let index = Index::new(&opts(dim)).map_err(|e| MnswError::Usearch(e.to_string()))?;
-        index
-            .load_from_buffer(payload)
-            .map_err(|e| MnswError::Usearch(e.to_string()))?;
-        if std::env::var("MNEME_HNSW_EFS").is_err() {
-            index.change_expansion_search(scaled_efs(index.size()));
+        let size = entry_len(dim);
+        if !body.chunks_exact(size).remainder().is_empty() {
+            return Err(damaged("a partial entry"));
         }
-        Ok(MnswIndex { index, dim })
+        // Validate every entry before the first add.
+        let mut seen = BTreeSet::new();
+        let mut entries: Vec<(u32, Vec<f32>)> = Vec::with_capacity(body.len() / size);
+        for entry in body.chunks_exact(size) {
+            let label = u32::from_le_bytes(entry[..4].try_into().expect("4 bytes"));
+            if !seen.insert(label) {
+                return Err(damaged("a slot is listed twice"));
+            }
+            let mut values = Vec::with_capacity(dim);
+            for n in 0..dim {
+                let at = 4 + 4 * n;
+                let value = f32::from_le_bytes(entry[at..at + 4].try_into().expect("4 bytes"));
+                if !value.is_finite() {
+                    return Err(damaged("a value is not finite"));
+                }
+                values.push(value);
+            }
+            entries.push((label, values));
+        }
+        let index = MnswIndex::new(dim, entries.len())?;
+        for (label, values) in &entries {
+            index.add(*label, values)?;
+        }
+        Ok(index)
     }
 
     /// Load an index of dimension `dim` from a `.mnsw` file written by [`MnswIndex::save`].

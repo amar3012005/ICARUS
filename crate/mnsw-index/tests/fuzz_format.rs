@@ -1,7 +1,8 @@
-//! Seeded mutation fuzzing of the `.mnsw` saved-index loader (F11). The index file is read by
-//! the usearch C++ core; a damaged file must be refused with an error, never a panic, an abort,
-//! a crash of the process, a hang or a huge allocation. An index that loads must answer a search
-//! without a panic. Runs in release; `ICARUS_FUZZ_ITERATIONS=n` multiplies the counts.
+//! Seeded mutation fuzzing of the `.mnsw` saved-index loader (F11). A saved index is read by
+//! `MnswIndex::load_from_buffer`, which validates every byte before usearch receives a vector:
+//! a damaged file must be refused with an error, never a panic, an abort, a crash of the
+//! process, a hang or a huge allocation. An index that loads must answer a search without a
+//! panic. Runs in release; `ICARUS_FUZZ_ITERATIONS=n` multiplies the counts.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 use mnsw_index::MnswIndex;
 
 const DIM: usize = 16;
+/// Header of a saved index: magic, dimension, count and the SHA-384 of the body.
+const HEADER: usize = 68;
 
 struct Rng(u64);
 
@@ -114,16 +117,19 @@ fn scale(base: usize) -> usize {
         .unwrap_or(1)
 }
 
-/// The frame `save_to_buffer` writes around a payload, with a correct length and digest: what
-/// somebody who can make a digest does. A payload altered inside this frame reaches usearch.
-fn reframe(dim: usize, payload: &[u8]) -> Vec<u8> {
+/// The frame `save_to_buffer` writes around a body, with a correct count and digest: what
+/// somebody who can make a digest does. A body altered inside this frame reaches the loader's
+/// entry checks, which must refuse it or accept only finite vectors.
+fn reframe(dim: usize, body: &[u8]) -> Vec<u8> {
     use sha2::{Digest, Sha384};
-    let mut out = Vec::with_capacity(20 + 48 + payload.len());
-    out.extend_from_slice(b"MNSWIDX1");
+    let entry = 4 + dim * 4;
+    let count = (body.len() / entry) as u64;
+    let mut out = Vec::with_capacity(HEADER + body.len());
+    out.extend_from_slice(b"MNSWIDX2");
     out.extend_from_slice(&(dim as u32).to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    out.extend_from_slice(&Sha384::digest(payload));
-    out.extend_from_slice(payload);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&Sha384::digest(body));
+    out.extend_from_slice(body);
     out
 }
 
@@ -152,19 +158,14 @@ fn load_and_search(bytes: &[u8]) -> bool {
     true
 }
 
-/// The usearch payload itself, behind a correct frame: the loader's own input.
-///
-/// Known residual (F11): a payload whose digest is right but whose graph is crafted loads, and
-/// then crashes usearch in `search` (SIGSEGV; saved input from this run: see BENCHMARKS.md).
-/// The digest guards against damage, not forgery; the store only loads an index it has
-/// authenticated (sealed stores), and never a plain store's file. So this run is ignored by
-/// default and kept for the record: `cargo test --release -p mnsw-index --test fuzz_format -- --ignored`.
-#[ignore = "usearch crashes on a crafted graph behind a valid digest; see BENCHMARKS.md"]
+/// The body of a saved index behind a correct frame: the loader's own entries, mutated. Before
+/// F11 the body was usearch's graph, which usearch loaded and searched; now every entry is
+/// checked by this crate and usearch only receives labels and finite vectors.
 #[test]
 fn fuzz_mnsw_usearch_payload() {
     let seed = seed_index();
-    let payload = seed[68..].to_vec();
-    let framed = reframe(DIM, &payload);
+    let body = seed[HEADER..].to_vec();
+    let framed = reframe(DIM, &body);
     assert!(load_and_search(&framed), "the reframed seed must load");
     let iterations = scale(20_000);
     let accepted = fuzz(
@@ -173,10 +174,9 @@ fn fuzz_mnsw_usearch_payload() {
         iterations,
         0xE2,
         |bytes| {
-            let out = bytes.to_vec();
-            if out.len() > 68 {
-                // Mutate the payload only; the frame is rebuilt around it.
-                let body = out[68..].to_vec();
+            if bytes.len() > HEADER {
+                // Mutate the body only; the frame is rebuilt around it.
+                let body = bytes[HEADER..].to_vec();
                 return load_and_search(&reframe(DIM, &body));
             }
             false
@@ -213,9 +213,9 @@ fn replay_saved_index() {
         return;
     };
     let saved = std::fs::read(path).expect("saved input");
-    // The fuzzer re-frames the payload of a mutated input before the load: do the same.
+    // The fuzzer re-frames the body of a mutated input before the load: do the same.
     let bytes = if std::env::var("ICARUS_MNSW_REPLAY_REFRAME").is_ok() {
-        reframe(DIM, &saved[68..])
+        reframe(DIM, &saved[HEADER..])
     } else {
         saved
     };
@@ -259,4 +259,42 @@ fn a_damaged_or_foreign_saved_index_is_refused_before_usearch_reads_it() {
     );
     assert!(MnswIndex::load_from_buffer(b"not an index at all, just text", DIM).is_err());
     assert!(MnswIndex::load_from_buffer(&[], DIM).is_err());
+}
+
+/// Regression (F11): behind a correct digest, a body that lists a slot twice, holds a value that
+/// is not finite, or is not a whole number of entries is refused by the loader's own checks.
+#[test]
+fn a_frame_with_a_valid_digest_but_a_bad_body_is_refused() {
+    let entry = |label: u32, value: f32| {
+        let mut e = label.to_le_bytes().to_vec();
+        for _ in 0..DIM {
+            e.extend_from_slice(&value.to_le_bytes());
+        }
+        e
+    };
+    let good = [entry(1, 0.5), entry(2, -0.25)].concat();
+    assert!(
+        MnswIndex::load_from_buffer(&reframe(DIM, &good), DIM).is_ok(),
+        "two entries load"
+    );
+    let twice = [entry(1, 0.5), entry(1, 0.25)].concat();
+    assert!(
+        MnswIndex::load_from_buffer(&reframe(DIM, &twice), DIM).is_err(),
+        "a slot twice"
+    );
+    let nan = [entry(1, 0.5), entry(2, f32::NAN)].concat();
+    assert!(
+        MnswIndex::load_from_buffer(&reframe(DIM, &nan), DIM).is_err(),
+        "a NaN value"
+    );
+    let inf = entry(3, f32::INFINITY);
+    assert!(
+        MnswIndex::load_from_buffer(&reframe(DIM, &inf), DIM).is_err(),
+        "an infinite value"
+    );
+    let short = good[..good.len() - 1].to_vec();
+    assert!(
+        MnswIndex::load_from_buffer(&reframe(DIM, &short), DIM).is_err(),
+        "a short entry"
+    );
 }
