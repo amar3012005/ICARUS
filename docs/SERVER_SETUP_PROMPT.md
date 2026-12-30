@@ -18,6 +18,10 @@ hosted service to sign up for. Work in steps, and stop to ask me at each marked 
    have a certificate, the setup makes a self-signed one: tell me clients must then be given that
    certificate file. Run `icarus server setup --org <name> --host <address>` and let it start the server,
    or use `--no-start` if I want to start it myself later.
+   If an earlier setup was interrupted, do not run it again blindly: ask me first. The recovery (move both
+   files in the server's `tls` folder aside, then run setup again) is in `RELEASE-0.4.0.md`, section 5.
+   If `<address>` is `::1`, the self-signed certificate does not list it: give a certificate that lists it
+   (`--cert` and `--key`), or use `127.0.0.1`.
 4. Token: the setup prints one token. Give it to me once, in this chat, and do not write it to a file,
    a log or a repository. Tell me it expires in 90 days and can be revoked with
    `icarus server token revoke <id>`.

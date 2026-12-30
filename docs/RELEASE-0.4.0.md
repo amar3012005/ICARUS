@@ -36,7 +36,7 @@ Then, in `dist/` (copy the final binaries there first):
     sh scripts/release-checksums.sh make  <dist-dir> 0.4.0    # <asset>.sha256 sidecars and SHA256SUMS
     sh scripts/release-checksums.sh check <dist-dir> 0.4.0    # recomputes; fails until SHA256SUMS.minisig verifies
 
-## 2. Signing (the key holder only; nothing in 0.4.0 has been signed)
+## 2. Signing (the key holder only; 0.4.0 is not released until this section is done)
 
 Installers and `icarus update` check the SHA-256 sidecar of the same release. They do not check a signature.
 The signature on `SHA256SUMS` is checked by `scripts/release-checksums.sh check` against the public key
@@ -55,25 +55,36 @@ Real paths on the release Mac (`#amars-macbook-pro-3`). Run them in this order, 
 
 `-E` makes an Ed25519 key. Current minisign defaults to a key type that writes `SHA256SUMS.minisig2`,
 which `check` does not read. The public key file is one new file in a commit after `dbdb5aa`; the signature
-is a release asset, not a repository file. Before the key exists `check` reports `unsigned: no SHA256SUMS.minisig`
-and exits 1. That is the expected state of 0.4.0 as released from this record.
+is a release asset, not a repository file. Until `release/icarus-release.pub` and `SHA256SUMS.minisig` exist,
+`check` exits 1 and 0.4.0 must not be tagged, released or published. Once the key holder has signed, `check`
+must pass against `release/icarus-release.pub` at the tag commit before any step of section 3.
 
 ## 3. Publish (in order)
+
+Prerequisites, all required before step 1: (a) the key holder's signature exists as `dist/SHA256SUMS.minisig`;
+(b) `scripts/release-checksums.sh check <dist-dir> 0.4.0` passes against `release/icarus-release.pub`
+in the tag commit; (c) each npm tarball matches its digest in section 6.4. Nothing is pushed, tagged,
+released or published before these hold.
+
 
 1. Check the remote: `git ls-remote origin factory/icarus-8b84ac4f`. On 30 Dec 2026 `origin` pointed to `ca3afa6`,
    which is an ancestor of `dbdb5aa` (41 commits on top), so a plain fast-forward push is possible and no force is needed.
 2. Push the branch (no force): `git push origin factory/icarus-8b84ac4f`.
 3. Tag the release commit (annotated, the same bot identity): `git tag -a v0.4.0 -m "ICARUS 0.4.0" <commit> && git push origin v0.4.0`.
+   The tag commit is the commit that adds `release/icarus-release.pub`, so the pinned key is in the tagged tree.
+   Its hash is recorded in the release notes once that commit exists. `e948985` is not the tag commit.
 4. GitHub release, not a draft, marked latest, with the assets from `dist/` (names as in `dist/`). `releases/latest`
    must serve v0.4.0, or it serves v0.3.98:
-   `gh release create v0.4.0 --repo amar3012005/ICARUS --title "ICARUS 0.4.0" --notes-file <notes.md> --latest dist/icarus-darwin-arm64 dist/icarus-darwin-arm64.sha256 dist/icarus-darwin-x64 dist/icarus-darwin-x64.sha256 dist/icarus-linux-x64 dist/icarus-linux-x64.sha256 dist/icarus-linux-arm64 dist/icarus-linux-arm64.sha256 dist/SHA256SUMS`
-   (add `dist/SHA256SUMS.minisig` only after the key holder has signed; 0.4.0 is released unsigned until then.)
+   `gh release create v0.4.0 --repo amar3012005/ICARUS --title "ICARUS 0.4.0" --notes-file <notes.md> --latest dist/icarus-darwin-arm64 dist/icarus-darwin-arm64.sha256 dist/icarus-darwin-x64 dist/icarus-darwin-x64.sha256 dist/icarus-linux-x64 dist/icarus-linux-x64.sha256 dist/icarus-linux-arm64 dist/icarus-linux-arm64.sha256 dist/SHA256SUMS dist/SHA256SUMS.minisig`
+   `dist/SHA256SUMS.minisig` is a required asset. The release is created only after the signature verifies (prerequisites above).
 5. Cold check: download `releases/latest/download/<asset>` and its `.sha256`, compare with `dist/SHA256SUMS`, run each
    Linux and macOS binary with `--version` (must print `0.4.0`); the x64 binary must pass `codesign --verify --strict`.
+   Also run `minisign -V -p release/icarus-release.pub -m SHA256SUMS` on the downloaded `SHA256SUMS`; it must report the signature verified.
 6. npm, from a clean checkout of the tag, `crate/mneme-node`: `npm ci --ignore-scripts`; place the four `.node` files in
    `artifacts/bindings-<triple>/`; `npx napi create-npm-dir -t .`; `npx napi artifacts --dir artifacts`; then publish
-   the platform packages first and the root package last, with the owner's npm token (`npm publish <tgz>`). The root
-   tarball carries all four addons, so it runs on its own. Compare the tarball digests with section 6.4 before publishing.
+   the platform packages first and the root package last, with the owner's npm token. Publish the files whose digests are
+   in section 6.4, as packed: `npm publish <file>.tgz`. Do not repack or rebuild them; a repack changes the bytes. Check
+   each digest before publishing. The root tarball carries all four addons, so it runs on its own.
    The 0.4.0 digests of the four platform tarballs are unchanged from the earlier set; the root tarball changed.
 7. Check: `npm view singulance-amr@0.4.0 version`; install into an empty folder; `icarus --version` prints 0.4.0.
 8. Update README "publish pending" wording and CHANGELOG "not yet published" to the published state, in a commit.
@@ -100,11 +111,24 @@ GitHub Actions is not run for this release (its workflows need the billing that 
 - The post-quantum TLS group (`X25519MLKEM768`) still comes from the OpenSSL inside Node, which needs OpenSSL 3.5 or
   newer there. That is Node's own library, not the `openssl` command. The server refuses a classical-only client on
   every run (section 6).
+- **`icarus server setup` can reuse a mismatched certificate pair (not fixed in 0.4.0; found by source review, not reproduced).**
+  `prepareTls` (`crate/mneme-node/server.js`) writes `tls/cert.pem` first and `tls/key.pem` second, in the server folder
+  `<ICARUS_HOME or MNEME_HOME, default ~/.icarus>/server/tls`. It reuses the pair when both files exist, without checking
+  that they match. If an earlier repair stopped after one file was written, the pair can be mismatched (the old key
+  beside a new certificate), or a key can be cut short; later setups keep reusing it.
+  Recovery: stop the server; move both files aside (in the `tls` folder: `mv cert.pem cert.pem.old` and `mv key.pem key.pem.old`);
+  run `icarus server setup --org <name> --host <address>` again. Check the new pair: the two lines printed by
+  `diff <(openssl x509 -in cert.pem -noout -pubkey) <(openssl pkey -in key.pem -pubout)` must be the same (no output from diff).
+  Clients that trusted the old certificate must be given the new one.
+- **The self-signed certificate has no `::1` address (not fixed in 0.4.0; deferred to 0.4.1).** `prepareTls` lists `localhost`
+  and `127.0.0.1`, and adds the `--host` value only when it is not one of `127.0.0.1`, `localhost`, `0.0.0.0`, `::` or `::1`.
+  So `::1` is never listed, even when asked for, and a client that connects to `https://[::1]:8443` fails hostname validation.
+  Workaround: give setup or start your own certificate that lists `::1` (`--cert <file> --key <file>`), or use `127.0.0.1`.
 - **Intel macOS was run only under Rosetta** on Apple Silicon (x86_64 Node 24.22.1, checksum-verified), not on Intel hardware.
 - **Linux ARM64 was run only in an arm64 container** on Apple Silicon, not on an arm64 server.
 - **Linux x64 was run in an emulated container** on Apple Silicon for the build and tests, not on x64 hardware.
 - Signatures: `install.sh`, `install.ps1` and `icarus update` check the same-release SHA-256 only. The minisign
-  signature is checked by hand (section 2) and is not yet made.
+  signature on `SHA256SUMS` is made by the key holder (section 2), and is checked by hand (section 7).
 
 ## 6. Record of the release check (30 Dec 2026, code commit `dbdb5aa`)
 
@@ -154,7 +178,7 @@ Two things found on the Mac while testing, not fixed in 0.4.0:
   `install.ps1`, `.github/workflows/*`, `README.md`, `docs/RELEASE-0.4.0.md`, `scripts/macos-bun-entitlements.plist`.
   No Rust file, no `Cargo.toml`, no `build.rs`, no napi config and no lock file changed. The four `.node` addons are
   therefore from `cbe86bf` in the npm packages (section 6.4).
-- Signing: not signed. No key was created. `check` reports `unsigned: no SHA256SUMS.minisig` and exits 1.
+- Signing: not signed. No key was created and there is no `SHA256SUMS.minisig`; `check` exits 1, so 0.4.0 is not released.
 - Publish state: see the release record `factory/icarus-8b84ac4f/release-0.4.0.md` for what was pushed, tagged, released or
   published on the day, with the commands and their results.
 
@@ -199,3 +223,27 @@ The root tarball differs from the earlier one because `files` now lists `self-si
 8. Website: the patch says writes are "not blocked by indexing, except during the first graph build". The repo's THESIS
    has no such statement. Keep or revert to the THESIS wording.
 9. The arm64 and x64 binary digests in the earlier 0.4.0 record (`1ed86c6f…`, `9bb082e6…`) are superseded by section 6.4.
+
+## 7. Checking a 0.4.0 download by hand (for users)
+
+Use this when you download a 0.4.0 binary from the release page instead of the installer. Installers and `icarus update` check
+only the SHA-256 of the same release, so this check is the only one that tests the key holder's signature.
+
+1. Get the public key from the tagged tree, not from the download page: `git show v0.4.0:release/icarus-release.pub > icarus-release.pub`
+   (run in a clone of the repository). Compare its key ID with the one written in the 0.4.0 release notes; the notes give it
+   once the key holder has signed. If they differ, stop.
+2. Download `SHA256SUMS`, `SHA256SUMS.minisig` and the binary for your platform (with its `.sha256` file) from the 0.4.0 release.
+3. Verify the signature on the checksum list:
+
+       minisign -V -p icarus-release.pub -m SHA256SUMS
+
+   It must print `Signature and comment signature verified`. Any other result means do not use the files.
+4. Verify the binary against the signed list (macOS: `shasum -a 256`; Linux: `sha256sum`):
+
+       shasum -a 256 -c --ignore-missing SHA256SUMS
+
+   It must print `OK` for your binary, for example `icarus-darwin-arm64: OK`.
+5. Only then make it executable and run `./icarus-<platform> --version`; it must print `0.4.0`.
+
+A valid signature shows that the key holder signed these checksums. It does not show that the code is safe. 0.4.0 has no Windows
+binary; on native Windows use WSL, which runs the Linux build.
