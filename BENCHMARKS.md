@@ -311,7 +311,7 @@ A store whose graph is enabled pays this at the first `enable_hnsw`, not at open
 
 This section is current. It replaces "Graph rebuild when the graph is enabled" and the "Not fuzzed" list above, where they differ.
 
-Machine: Apple M5 Max Mac (`#amars-macbook-pro-3`), Darwin 27.0.0 arm64, rustc 1.100.1, Node v24.22.1. Code: `01c6203` plus the commit that adds this section. Vectors: the same seeded clustered vectors as above (synthetic, not real embeddings). Command: `bash bench/run_f11.sh` (quiet), and `F11_BUSY=4 bash bench/run_f11.sh` (loaded: four busy threads spin during the signed inserts).
+Machine: Apple M5 Max Mac (`#amars-macbook-pro-3`), Darwin 27.0.0 arm64, rustc 1.100.1, Node v24.22.1. Code: `01c6203` plus `d57ed53` (the graph change, the new tests and the fuzzers); this section is added in `6b7d0dc`. Vectors: the same seeded clustered vectors as above (synthetic, not real embeddings). Command: `bash bench/run_f11.sh` (quiet), and `F11_BUSY=4 bash bench/run_f11.sh` (loaded: four busy threads spin during the signed inserts).
 
 ### What changed
 
