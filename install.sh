@@ -105,6 +105,21 @@ banner() {
 
 need() { command -v "$1" >/dev/null 2>&1; }
 
+# ICARUS 0.4.0 ships no native Windows build. Refuse a native Windows shell (Git Bash, MSYS,
+# Cygwin) before anything is downloaded, created, moved or compiled. This does not depend on a
+# 404 from a mutable `latest` URL, and it runs in the calling shell: a `die` inside a command
+# substitution only exits that subshell, which is how an earlier draft went on to a source build.
+# WSL reports Linux from uname and is not refused here.
+refuse_native_windows() {
+  case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) case "${OSTYPE:-}" in msys*|cygwin*) ;; *) return 0 ;; esac ;;
+  esac
+  rgb 247 118 142 "✗ ICARUS 0.4.0 has no native Windows build (Linux and macOS only). Nothing was downloaded, created or changed."
+  printf '%s\n' "  On Windows, use WSL and this installer, or install an older release with install.ps1 -ReleaseTag v0.3.98." >&2
+  exit 1
+}
+
 # curl's built-in meter animates when a response has no Content-Length (including
 # redirects and tiny checksum files). Render bytes actually received instead.
 download_progress_line() {
@@ -166,10 +181,7 @@ binary_asset_name() {
   case "$(uname -s)" in
     Linux)  os="linux" ;;
     Darwin) os="darwin" ;;
-    MINGW*|MSYS*|CYGWIN*)
-      die "Windows shell detected. ICARUS 0.4.0 has no Windows build (Linux and macOS only). install.ps1 says so and points to the last Windows release; nothing was installed."
-      ;;
-    *) return 1 ;; # Windows/other: no prebuilt binary yet, fall back to source build
+    *) return 1 ;; # native Windows never gets here: refuse_native_windows stops the install first
   esac
   case "$(uname -m)" in
     x86_64|amd64) arch="x64" ;;
@@ -256,6 +268,7 @@ commit_verified_binary() {
 
 try_binary_install() {
   local asset url expected actual matches
+  refuse_native_windows
   asset="$(binary_asset_name)" || { warn "no prebuilt binary for $(uname -s)/$(uname -m) — building from source"; return 1; }
   if [ "$RELEASE_TAG" = "latest" ]; then
     url="${REPO}/releases/latest/download/${asset}"
@@ -679,6 +692,7 @@ verify() {
 }
 
 main() {
+  refuse_native_windows
   banner
   choose_install_profile
   if try_binary_install; then

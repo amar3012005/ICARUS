@@ -134,6 +134,25 @@ jobs:
         working-directory: crate/mneme-node
         run: bun build --compile ./mneme-cli.js --outfile "${{ matrix.asset }}"
 
+      # A macOS build made by bun can carry a signature that no longer matches its contents: a
+      # cross-compiled bun-darwin-x64 keeps Bun's signed base and injects the program without
+      # re-signing (`codesign --verify`: "invalid signature (code or signature have been
+      # modified)"). Re-sign ad hoc with the entitlements Bun needs, only when the signature
+      # does not verify, and verify again. Ad-hoc is not Developer ID and not notarized.
+      - name: Ensure the macOS build has a valid code signature
+        if: startsWith(matrix.asset, 'icarus-darwin-')
+        working-directory: crate/mneme-node
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          if ! codesign --verify --strict "$ASSET" 2>/dev/null; then
+            codesign --force --sign - --options runtime \
+              --entitlements "$GITHUB_WORKSPACE/scripts/macos-bun-entitlements.plist" "$ASSET"
+          fi
+          codesign --verify --strict --verbose=2 "$ASSET"
+
       # Prove the artifact RUNS and reports the expected version. A binary that builds but
       # cannot execute (wrong target, missing addon) is exactly what shipped before this
       # check existed, and `--version` is answered before config/shard/addon load precisely

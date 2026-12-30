@@ -25,6 +25,16 @@ function Write-Info([string]$Message) { Write-Host "[icarus] $Message" -Foregrou
 function Write-Ok([string]$Message) { Write-Host "[icarus] $Message" -ForegroundColor Green }
 function Fail([string]$Message) { throw "ICARUS install failed: $Message" }
 
+# ICARUS 0.4.0 ships no native Windows build. This check runs before the first directory is
+# created, before any file is moved and before any request is made, so it never depends on a 404
+# from the mutable `latest` URL. `latest` is refused too: once 0.4.0 is the latest release, it
+# resolves to a release with no Windows asset. WSL uses install.sh and is not affected.
+# When a Windows build ships again, change this list in the same commit that adds the asset.
+$RefusedWindowsTags = @('latest', '0.4.0', 'v0.4.0')
+if ($RefusedWindowsTags -contains $ReleaseTag.Trim()) {
+  throw "ICARUS install refused: release '$ReleaseTag' has no native Windows build. ICARUS 0.4.0 ships Linux and macOS only. Nothing was downloaded, created or changed. On Windows, use WSL with install.sh, or install the last published Windows build with: install.ps1 -ReleaseTag v0.3.98 (that release is not checked by this installer's 0.4.0 rule)."
+}
+
 function Recover-InterruptedInstall {
   if (Test-Path -LiteralPath $Target) { return }
   if (Test-Path -LiteralPath $Staged) {

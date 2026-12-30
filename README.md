@@ -82,8 +82,10 @@ the last Windows build is v0.3.98.
 curl -fsSL https://raw.githubusercontent.com/amar3012005/ICARUS/main/install.sh | bash
 ```
 
-**Windows:** ICARUS 0.4.0 has no Windows build. `install.ps1` stops with a message and changes nothing.
-The last Windows build is v0.3.98.
+**Windows:** ICARUS 0.4.0 has no native Windows build. `install.ps1` refuses `latest`, `0.4.0` and `v0.4.0`
+before it downloads anything, creates a directory or moves a file, and says so. `install.sh` refuses in
+Git Bash, MSYS and Cygwin, also before any download. WSL runs as Linux and uses the `install.sh` command above.
+To install the last Windows build, v0.3.98, run `install.ps1 -ReleaseTag v0.3.98`.
 
 The POSIX installer guides you through optional setup. Open a new terminal after installation, or make
 the command available in your current terminal with:
