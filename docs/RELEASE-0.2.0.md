@@ -1,7 +1,7 @@
 # Release 0.2.0: how it is built without GitHub Actions
 
-Status: prepared locally, nothing published. The owner decides each outward step (npm publish, the git
-tag, the GitHub release, the website wording).
+Status: prepared locally, nothing published, nothing pushed. The owner decides each outward step (npm publish,
+the git tag, the GitHub release, the website wording, the signature on SHA256SUMS).
 
 ## What a release is
 
@@ -13,15 +13,19 @@ tag, the GitHub release, the website wording).
    `icarus-linux-x64`, `icarus-linux-arm64`, `icarus-win32-x64.exe`), each with a `<asset>.sha256` sidecar, a
    `SHA256SUMS` file and, from the key holder, a signature on `SHA256SUMS`.
 
-## Platform status
+## Platform status (commit a129810, docs after it: d76e4ad)
 
 | Platform | Built where | Checked | Status |
 |---|---|---|---|
-| Linux x64 | this build machine (Linux x86_64, Node 22.23.5, Rust 1.101) | npm test, engine tests, pack and install from the tarball, CLI save/recall/verify, server setup, hybrid and classical TLS | built and checked here |
-| macOS arm64 | Apple M5 Max, macOS 27.0.1 (linked computer `#amars-macbook-pro-3`) | see the Mac build log | built on the Mac, see `icarus-e2e/f12-0.2.0/` |
-| macOS x64 | not built | — | needs an Intel Mac, or a cross build from the arm64 Mac (below) |
-| Linux arm64 | not built | — | cross build possible (below); cannot be run here |
-| Windows x64 | not built | — | needs a Windows machine (below) |
+| Linux x64 | this build machine (Linux x86_64, Node 22.23.5, Rust 1.101) | npm test 211/0, engine 37/0, pack, install into an empty folder, `icarus --version` 0.2.0, `server setup` and `server start` from a clean home, `/health` 200 over TLS 1.3, binary graph check, server tests on the binary 9/9 | built and checked; sha256 `badff2f9b188fb850129f0d8f54daea78cbcd58b6ba681458c19a8177f101550` |
+| macOS arm64 | Apple M5 Max, `#amars-macbook-pro-3` | npm test 211/0, engine 37/0, pack, install into an empty folder, binary `--version` 0.2.0, graph check, server tests on the binary 9/9 | built and checked; sha256 `636a52f1fdbca3c8227bfa46c56106d5e9e3b0dbc12ef8faeced5fe6461f2738` |
+| macOS x64 | the same Mac, cross target `x86_64-apple-darwin` | the binary is Mach-O x86_64; `--version` 0.2.0 under Rosetta; not run on Intel hardware | built, partly checked; sha256 `dadf063d84fa9c43c7dd0c4ceda83017ad998ac738104b410fbc38b19f48784f` |
+| Linux arm64 | this Linux x86 machine, cross build with zig (below) | the file is an aarch64 ELF; never run (no arm64 machine, no qemu here) | built, not run; sha256 `fce617d6fc28fa882de9bc26b481f2764f5d9d81d59aecb5756b692c7761b7f2` |
+| Windows x64 | not built | — | needs MSVC (a Windows machine, or cargo-xwin with Microsoft's SDK under its licence) |
+
+The checksum script was run on a temporary folder with the real Linux binary and four labelled stand-ins: it wrote
+the sidecars and `SHA256SUMS`, passed, failed on a tampered file, and refused a wrong version. The stand-ins were
+not release assets.
 
 ## Commands
 
@@ -29,12 +33,12 @@ Every build starts from the release commit with the toolchain pinned: Rust 1.89 
 Node 22 (for the engine tests; the release binary is built with bun).
 
 ```sh
-# 1. the Node package and its tests
+# 1. the Node package and its tests (npm 11 works: the lock file matches package.json)
 cd crate/mneme-node
-npm ci --ignore-scripts          # works with npm 10 and npm 11
-npx napi build --release --target <rust-triple>
+npm ci --ignore-scripts
+npx napi build --release --target <rust-triple>      # or --platform for a file named by platform
 npm test && npm run test:engine
-npm pack                         # check it: install it into an empty folder and run icarus --version
+mkdir -p ../../dist/pack && npm pack --pack-destination ../../dist/pack   # the folder must exist first
 
 # 2. the single-file CLI for this platform (the same step as the release workflow)
 npm install --prefix ../../tools bun@latest
@@ -48,15 +52,20 @@ ICARUS_TEST_BIN=./icarus-<asset> node --test tests/engine/server.test.mjs
 scripts/release-checksums.sh make <dist-dir> 0.2.0
 ```
 
-Cross builds, not run here:
+### Cross builds (how the three missing binaries were made)
 
-- macOS x64 from an arm64 Mac: `rustup target add x86_64-apple-darwin`, `napi build --target x86_64-apple-darwin`,
-  `bun build --compile --target=bun-darwin-x64`.
-- Linux arm64 on an x86 Linux machine: `rustup target add aarch64-unknown-linux-gnu` and a cross C compiler
-  (`zig cc -target aarch64-linux-gnu` or `gcc-aarch64-linux-gnu`), then `napi build --target aarch64-unknown-linux-gnu`
-  and `bun build --compile --target=bun-linux-arm64`. The binary is not run until it is on an arm64 machine.
+- macOS x64 from an arm64 Mac (done): `rustup target add x86_64-apple-darwin`,
+  `npx napi build --release --target x86_64-apple-darwin`, then
+  `bun build --compile --target=bun-darwin-x64 ./mneme-cli.js --outfile icarus-darwin-x64`.
+- Linux arm64 from an x86 Linux machine (done): `rustup target add aarch64-unknown-linux-gnu`, then zig as the C and
+  C++ compiler, installed with pip (`ziglang`). Each wrapper drops any `--target=` argument that cc-rs passes and
+  calls `python -m ziglang cc|c++ -target aarch64-linux-gnu`. Set `CC_`, `CXX_`, `AR_` and
+  `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` for `aarch64_unknown_linux_gnu`, then
+  `npx napi build --release --target aarch64-unknown-linux-gnu` and
+  `bun build --compile --target=bun-linux-arm64 ./mneme-cli.js --outfile icarus-linux-arm64`.
+  The binary is not run until it is on an arm64 machine.
 - Windows x64: `x86_64-pc-windows-msvc` needs the MSVC toolchain, which only Windows provides (or cargo-xwin, which
-  downloads Microsoft's SDK under its licence). The build is then run on Windows and checked with
+  downloads Microsoft's SDK under its licence). Build it on Windows, then check it with
   `icarus-win32-x64.exe --version`.
 
 ## Signing
@@ -70,4 +79,6 @@ release as unsigned and the release is not published.
 
 - The attestations (`gh attestation verify`) and the SBOM attached by the workflow: not produced.
 - The GitHub release, the "latest" pointer and the cold-download checks in `release-cli.yml`: run them by hand
-  once the assets are uploaded.
+  once the assets are uploaded. Note: `install.sh` and `install.ps1` read `releases/latest`. The public CLI is at
+  v0.3.98 and `VERSION` now says 0.2.0, so a 0.2.0 release marked latest would be older than the version users
+  already have. The owner decides the version number before publishing.
