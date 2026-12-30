@@ -905,13 +905,9 @@ async function cmdHarnessSkill(flags, command = 'harness-skill') {
   throw new Error(`usage: icarus ${command} <capture|save-capture|brief|propose|evaluate|outcome|review|promote|retire>`);
 }
 
-// Recall is LOCAL-ONLY, always — never routes to HIVEMIND's shared /api/recall regardless of
-// connection state. Real reason, not a style choice: an actual test session against a real
-// HIVEMIND org saw completely unrelated OTHER users'/orgs' private content come back for this
-// org's own queries — a live cross-tenant leak on the server's shared recall index, not a
-// hypothetical. The local .amr shard is the only surface that can't leak another tenant's data
-// by construction. HIVEMIND is still used for ingest/save PROCESSING and as free embed+rerank
-// helper services (see recallQuery()'s own use of them) — just never as the actual search index.
+// Recall is LOCAL-ONLY, always, whatever the connection state: the search runs against this
+// machine's own .amr shard. HIVEMIND is used for ingest/save processing and as embed+rerank
+// helper services (see recallQuery()), never as the search index.
 async function cmdRecall(flags, cfg) {
   const q = flags._[0];
   const org = flags.org || 'default';
@@ -938,8 +934,7 @@ async function cmdRecall(flags, cfg) {
 // real local embedding otherwise), NOT evidence-only. Recallable via /recall alongside anything
 // /ingest already stored — see hivemindSaveMemory()/saveLocalMemory()'s own doc comments.
 //
-// Real gap caught testing this before shipping: /recall is LOCAL ONLY (this session's own fix
-// for the cross-tenant leak), so a cloud-only save via hivemindSaveMemory() was completely
+// Real gap caught testing this before shipping: /recall is LOCAL ONLY, so a cloud-only save via hivemindSaveMemory() was completely
 // unrecallable — `icarus save "..."` then `icarus recall` on the exact same text returned ZERO
 // hits. The HIVEMIND-routed branch now ALSO writes the same text into the local shard
 // (saveLocalMemory — cheap, no extra network round-trip since the text is already in hand,
@@ -2009,9 +2004,7 @@ async function main() {
                                         dedup) -- not yet read server-side, sent to match the
                                         real contract exactly.
   icarus recall "<query>" --org <name> [--k 5] [--pq]
-                                        LOCAL ONLY, always -- never routes to HIVEMIND's shared
-                                        recall (a real cross-tenant leak was found there: other
-                                        orgs' private content came back for this org's queries).
+                                        LOCAL ONLY, always -- searches this machine's own store.
                                         Dense (HNSW, when a bounded auxiliary embedding is
                                         available) and lexical (BM25) results merge via Reciprocal
                                         Rank Fusion. A connected bge-reranker-v2-m3 may refine

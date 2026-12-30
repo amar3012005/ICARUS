@@ -73,10 +73,10 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/amar3012005/ICARUS.git",
+    "url": "git+https://github.com/singulancelabs/ICARUS.git",
     "directory": "crate/mneme-node"
   },
-  "homepage": "https://github.com/amar3012005/ICARUS",
+  "homepage": "https://github.com/singulancelabs/ICARUS",
   "devDependencies": {
     "@napi-rs/cli": "^2.18.4"
   },

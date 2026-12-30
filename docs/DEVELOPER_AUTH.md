@@ -62,7 +62,7 @@ preventing concurrent redemption of a one-shot code.
 ## Release and acceptance — 19 October 2026
 
 - CLI **v0.3.90**: source/tag `53d99eda62e59e91b11f36625439ed46a175ee8c`,
-  [published release](https://github.com/amar3012005/ICARUS/releases/tag/v0.3.90).
+  [published release](https://github.com/singulancelabs/ICARUS/releases/tag/v0.3.90).
   Release workflow `39265537628` passed all five platform builds, publication, Windows and
   Linux ARM64 cold checks. The release contains binaries, checksums and SBOMs. The public macOS
   ARM64 artifact passed checksum, version and GitHub provenance verification. Staged macOS ARM64
@@ -120,7 +120,7 @@ presence is independent of this account flow.
 
 ## Timeout patch release — v0.3.91
 
-Published [v0.3.91](https://github.com/amar3012005/ICARUS/releases/tag/v0.3.91) from
+Published [v0.3.91](https://github.com/singulancelabs/ICARUS/releases/tag/v0.3.91) from
 `8cef678df854c2404f305ffbe461cbeb8cb3f440`. Workflow `39268732885` passed all five platform
 builds, publication, and Windows/Linux ARM64 cold-download checks. All 154 CLI tests passed,
 including default-timeout and fresh-state/PKCE recovery coverage. The built macOS ARM64 binary

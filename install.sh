@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ICARUS installer — curl -fsSL https://raw.githubusercontent.com/amar3012005/ICARUS/main/install.sh | bash
+# ICARUS installer — curl -fsSL https://raw.githubusercontent.com/singulancelabs/ICARUS/main/install.sh | bash
 #
 # Installs ICARUS (the .amr memory filesystem) locally. On a platform with a prebuilt release
 # binary, this downloads ONE self-contained executable (Rust engine + Node runtime bundled via
@@ -13,7 +13,7 @@
 # (crate/mneme-node etc.) — nothing a user runs or configures should say it.
 set -euo pipefail
 
-REPO="${ICARUS_REPO:-https://github.com/amar3012005/ICARUS}"
+REPO="${ICARUS_REPO:-https://github.com/singulancelabs/ICARUS}"
 BRANCH="${ICARUS_BRANCH:-main}"
 RELEASE_TAG="${ICARUS_RELEASE_TAG:-latest}"
 HOME_DIR="${ICARUS_HOME:-$HOME/.icarus}"

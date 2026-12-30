@@ -1,7 +1,7 @@
 # ICARUS Windows installer
 #
 # Run from PowerShell:
-#   irm https://raw.githubusercontent.com/amar3012005/ICARUS/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/singulancelabs/ICARUS/main/install.ps1 | iex
 #
 # Downloads only the public release artifact, verifies the checksum bound to that exact asset,
 # executes the candidate before committing, and retains one rollback binary. It never reads or
@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Repository = 'https://github.com/amar3012005/ICARUS'
+$Repository = 'https://github.com/singulancelabs/ICARUS'
 $Asset = 'icarus-win32-x64.exe'
 $BinDir = Join-Path $InstallRoot 'bin'
 $Target = Join-Path $BinDir 'icarus.exe'

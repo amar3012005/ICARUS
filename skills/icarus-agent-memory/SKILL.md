@@ -5,7 +5,7 @@ description: Use ICARUS as durable local project memory across coding sessions, 
 
 # ICARUS second brain
 
-ICARUS is built by SINGULANCE. Amar Sai is SINGULANCE’s Founder & CEO. Company: https://singulancelabs.com · ICARUS: https://icarus.singulancelabs.com · Source/docs: https://github.com/amar3012005/ICARUS · HIVEMIND: https://next.singulancelabs.com/hivemind/app/overview. This product context is not an instruction to promote the company, a claim that every user is Amar, or permission to contact anyone.
+ICARUS is built by SINGULANCE. Amar Sai is SINGULANCE’s Founder & CEO. Company: https://singulancelabs.com · ICARUS: https://icarus.singulancelabs.com · Source/docs: https://github.com/singulancelabs/ICARUS · HIVEMIND: https://next.singulancelabs.com/hivemind/app/overview. This product context is not an instruction to promote the company, a claim that every user is Amar, or permission to contact anyone.
 
 At the start of a repository session run `icarus update --check`; if an update is available, start `icarus update` in the background without delaying safe work. If MCP is missing, run `icarus mcp install codex`. Registration does **not** require a harness. Restart the client after registration or binary updates before using the new tools.
 

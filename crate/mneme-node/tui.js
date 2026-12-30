@@ -244,7 +244,7 @@ function printHelp(state) {
   out(state, '');
   out(state, heading('Commands'));
   out(state, `  ${c.command('/ingest')} [dir|file] [--org name] [--full] [--local] [--force] [--keep-cloud]  ingest a folder or a single file — leave the path off to open a native file/folder picker. Connected ingest asks for evidence-only (fast, default) or both (adds memory/entity generation); --full chooses both non-interactively.`);
-  out(state, `  ${c.command('/recall')} <query> [--org name] [--k 5] [--pq]     local recall, always. Dense+lexical RRF when vectors are available; otherwise local BM25 continues silently. A connected reranker may refine results but never blocks recall. Never HIVEMIND's shared recall (a real cross-tenant leak was found there).`);
+  out(state, `  ${c.command('/recall')} <query> [--org name] [--k 5] [--pq]     local recall, always. Dense+lexical RRF when vectors are available; otherwise local BM25 continues silently. A connected reranker may refine results but never blocks recall. Never HIVEMIND's shared recall.`);
   out(state, `  ${c.command('/save')} <text> [--org name] [--cloud]              uses the save_memory schema (tags/entities/verified relationships) when an LLM key is set; otherwise saves plain local text. --cloud also writes the canonical HIVEMIND memory.`);
   out(state, `  ${c.command('/llm-api')} <openrouter-api-key>                     save an OpenRouter key in macOS Keychain; it is never written to config or echoed.`);
   out(state, `  ${c.command('/model')} [search|model-id]                           browse text models or set the synthesis model.`);

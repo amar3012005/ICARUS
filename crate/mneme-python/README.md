@@ -1,6 +1,6 @@
 # mneme-python
 
-Python binding for [mneme](https://github.com/amar3012005/ICARUS) — a memory filesystem for AI
+Python binding for [mneme](https://github.com/singulancelabs/ICARUS) — a memory filesystem for AI
 agents: per-tenant vector + temporal + graph store, encrypted on disk, plus native BM25 lexical search. Same
 engine and on-disk format the Node binding (`singulance-amr`) wraps — one Rust core, two language
 bindings, identical behavior and identical store files. Not a reimplementation.
@@ -10,7 +10,7 @@ bindings, identical behavior and identical store files. Not a reimplementation.
 Build the Python binding from source with [maturin](https://www.maturin.rs/):
 
 ```bash
-git clone https://github.com/amar3012005/ICARUS
+git clone https://github.com/singulancelabs/ICARUS
 cd ICARUS/crate/mneme-python
 pip install maturin
 maturin develop --release

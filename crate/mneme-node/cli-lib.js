@@ -2328,17 +2328,10 @@ async function hivemindIngestDir(dir, org, cfg, onProgress, opts = {}) {
   };
 }
 
-// hivemindRecallQuery (POST /api/recall) EXISTED here and was removed — a real, live cross-
-// tenant data leak, not a hypothetical: a real test session saw completely unrelated users' and
-// orgs' private content (other companies' sales-pipeline docs, unrelated personal messages) come
-// back for queries scoped to this user's own org tag. This was already flagged as an unverified
-// caveat in this function's own prior doc comment ("not verified to be org-scoped server-side
-// yet") — that caveat turned out to be real. Recall must NEVER hit the server's shared recall
-// index again. HIVEMIND is still used for ingest/save PROCESSING (chunking, OCR, extraction, the
-// real embedding/rerank helper services) — recallQuery() below already calls those same free
-// services for the query-embedding and rerank steps when connected — but the actual search
-// happens ONLY against this machine's own local .amr shard, which by construction can never
-// return another tenant's data.
+// Recall never uses HIVEMIND's server-side recall index. HIVEMIND, when connected, is used for
+// ingest and save processing (chunking, OCR, extraction) and for the query-embedding and rerank
+// steps in recallQuery() below; the search itself runs only against this machine's own local
+// .amr shard.
 
 /** Real reported bug: every org, even a brand-new one with zero memories, showed ~4.2 MB of
  * "storage" in /status and the ingest org-picker. Root cause, confirmed by comparing `stat`'s
@@ -2487,7 +2480,7 @@ function updateAssetName() {
 async function checkForUpdate() {
   const current = `v${ICARUS_VERSION}`;
   try {
-    const res = await fetch('https://api.github.com/repos/amar3012005/ICARUS/releases/latest', {
+    const res = await fetch('https://api.github.com/repos/singulancelabs/ICARUS/releases/latest', {
       headers: { Accept: 'application/vnd.github+json' },
     });
     if (!res.ok) return { current, latest: null, upToDate: null };
@@ -2626,10 +2619,10 @@ async function performSelfUpdate(onProgress, { restartTui = false } = {}) {
     throw new Error('running from source (node mneme-cli.js), not the compiled binary — update via `git pull` in your ICARUS checkout instead');
   }
   const asset = updateAssetName();
-  if (!asset) throw new Error(`no prebuilt binary for ${process.platform}/${process.arch} — update from source: https://github.com/amar3012005/ICARUS`);
-  const url = `https://github.com/amar3012005/ICARUS/releases/latest/download/${asset}`;
+  if (!asset) throw new Error(`no prebuilt binary for ${process.platform}/${process.arch} — update from source: https://github.com/singulancelabs/ICARUS`);
+  const url = `https://github.com/singulancelabs/ICARUS/releases/latest/download/${asset}`;
   const [res, checksumRes] = await Promise.all([fetch(url), fetch(`${url}.sha256`)]);
-  if (!res.ok && process.platform === 'win32' && res.status === 404) throw new Error(`the latest release has no Windows build (${asset}). ICARUS 0.4.0 ships Linux and macOS only; your install is kept. The last published Windows build is v0.3.98: https://github.com/amar3012005/ICARUS/releases/tag/v0.3.98`);
+  if (!res.ok && process.platform === 'win32' && res.status === 404) throw new Error(`the latest release has no Windows build (${asset}). ICARUS 0.4.0 ships Linux and macOS only; your install is kept. The last published Windows build is v0.3.98: https://github.com/singulancelabs/ICARUS/releases/tag/v0.3.98`);
   if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
   if (!checksumRes.ok) throw new Error(`release checksum download failed: HTTP ${checksumRes.status}`);
   const [buf, checksumText] = await Promise.all([readReleaseAsset(res, onProgress), checksumRes.text()]);

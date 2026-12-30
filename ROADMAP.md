@@ -9,7 +9,7 @@
 
 ## Current production state (do not regress)
 
-- `singulance-amr@0.1.0` published on npm (macOS arm64). Repo `github.com/amar3012005/ICARUS` is
+- `singulance-amr@0.1.0` published on npm (macOS arm64). Repo `github.com/singulancelabs/ICARUS` is
   currently **PRIVATE** — the install instructions below cannot work for anyone outside the org
   until it is made public.
 - LIVE in HIVEMIND production: org `723f0f5b` (sai@bundb.de) served by `.amr`; **only that org**.

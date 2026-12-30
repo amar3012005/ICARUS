@@ -85,9 +85,8 @@ by test.
 
 ## Behavioural guarantees
 
-- **Recall is local, always.** It never queries a shared server-side recall index. This is not
-  a preference: a real cross-tenant leak was found in a server recall path — queries scoped to
-  one org returned other tenants' private content — and that path was removed. HIVEMIND, when
+- **Recall is local, always.** It searches this machine's own store and never queries a shared
+  server-side recall index. HIVEMIND, when
   connected, contributes only query embeddings and cross-encoder reranking on top of locally
   retrieved candidates.
 - **Local-only by default.** `save` writes locally; `--cloud` is an explicit opt-in.

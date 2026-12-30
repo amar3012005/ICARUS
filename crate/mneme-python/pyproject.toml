@@ -18,7 +18,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
-Repository = "https://github.com/amar3012005/ICARUS"
+Repository = "https://github.com/singulancelabs/ICARUS"
 
 # Neither integration is a hard dependency of the core binding -- both are pure-Python adapters
 # that import their framework lazily (see mneme_integrations/*.py), so importing mneme_python

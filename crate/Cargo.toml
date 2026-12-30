@@ -8,7 +8,7 @@ members = ["mneme-probe", "icarus-crypto", "icarus-ledger", "mseg-format", "mseg
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/amar3012005/ICARUS"
+repository = "https://github.com/singulancelabs/ICARUS"
 # Nothing here goes to crates.io; releases are npm packages and binaries.
 publish = false
 # 1.89: the floor of the current releases of the crypto crates and rusqlite.

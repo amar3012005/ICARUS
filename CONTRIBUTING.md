@@ -27,7 +27,7 @@ Node 20 installed:
 
 ```bash
 sudo apt-get install -y build-essential python3-dev git
-git clone https://github.com/amar3012005/ICARUS.git
+git clone https://github.com/singulancelabs/ICARUS.git
 cd ICARUS/crate
 cargo build --workspace --release
 cargo test --workspace

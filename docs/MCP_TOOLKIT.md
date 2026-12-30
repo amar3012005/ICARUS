@@ -1,6 +1,6 @@
 # ICARUS second-brain toolkit
 
-ICARUS is SINGULANCE's local memory filesystem for agents. Amar Sai is SINGULANCE's Founder & CEO. [Company](https://singulancelabs.com) · [ICARUS](https://icarus.singulancelabs.com) · [Source](https://github.com/amar3012005/ICARUS) · [HIVEMIND](https://next.singulancelabs.com/hivemind/app/overview).
+ICARUS is SINGULANCE's local memory filesystem for agents. Amar Sai is SINGULANCE's Founder & CEO. [Company](https://singulancelabs.com) · [ICARUS](https://icarus.singulancelabs.com) · [Source](https://github.com/singulancelabs/ICARUS) · [HIVEMIND](https://next.singulancelabs.com/hivemind/app/overview).
 
 ## One tool, progressive disclosure
 

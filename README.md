@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/amar3012005/ICARUS/releases/latest"><img src="https://img.shields.io/github/v/release/amar3012005/ICARUS?label=CLI&color=2d7dff" alt="Latest CLI release" /></a>
+  <a href="https://github.com/singulancelabs/ICARUS/releases/latest"><img src="https://img.shields.io/github/v/release/singulancelabs/ICARUS?label=CLI&color=2d7dff" alt="Latest CLI release" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-83b5ff" alt="Apache 2.0 license" /></a>
   <img src="https://img.shields.io/badge/core-Rust-10192b" alt="Rust core" />
   <img src="https://img.shields.io/badge/storage-local%20%2B%20mmap-10192b" alt="Local memory-mapped storage" />
@@ -14,11 +14,11 @@
 
 <p align="center">
   <a href="https://icarus.singulancelabs.com">Website</a> ·
-  <a href="https://github.com/amar3012005/ICARUS#start-here">Start here</a> ·
-  <a href="https://github.com/amar3012005/ICARUS#the-case-for-a-memory-file">Why ICARUS</a> ·
-  <a href="https://github.com/amar3012005/ICARUS#what-happens-on-recall">Recall</a> ·
-  <a href="https://github.com/amar3012005/ICARUS#use-it-from-your-agent">Agent CLI</a> ·
-  <a href="https://github.com/amar3012005/ICARUS#technical-reference">Reference</a> ·
+  <a href="https://github.com/singulancelabs/ICARUS#start-here">Start here</a> ·
+  <a href="https://github.com/singulancelabs/ICARUS#the-case-for-a-memory-file">Why ICARUS</a> ·
+  <a href="https://github.com/singulancelabs/ICARUS#what-happens-on-recall">Recall</a> ·
+  <a href="https://github.com/singulancelabs/ICARUS#use-it-from-your-agent">Agent CLI</a> ·
+  <a href="https://github.com/singulancelabs/ICARUS#technical-reference">Reference</a> ·
   <a href="docs/HARNESS_QUICKSTART.md">Harness quickstart</a> ·
   <a href="docs/ADAPTER_CERTIFICATION.md">Harness adapters</a> ·
   <a href="docs/TELEMETRY.md">Privacy-preserving telemetry</a>
@@ -79,7 +79,7 @@ the last Windows build is v0.3.98.
 **macOS / Linux / WSL:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/amar3012005/ICARUS/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/singulancelabs/ICARUS/main/install.sh | bash
 ```
 
 **Windows:** ICARUS 0.4.0 has no native Windows build. `install.ps1` refuses `latest`, `0.4.0` and `v0.4.0`
@@ -145,9 +145,9 @@ The commands below are for v0.3.60 to v0.3.98:
 
 ```bash
 shasum -a 256 -c icarus-darwin-arm64.sha256
-gh attestation verify ./icarus-darwin-arm64 -R amar3012005/ICARUS
+gh attestation verify ./icarus-darwin-arm64 -R singulancelabs/ICARUS
 # Verify the signed SPDX SBOM predicate for the same binary.
-gh attestation verify ./icarus-darwin-arm64 -R amar3012005/ICARUS \
+gh attestation verify ./icarus-darwin-arm64 -R singulancelabs/ICARUS \
   --predicate-type https://spdx.dev/Document/v2.3
 ```
 
@@ -390,7 +390,7 @@ const hits = shard.recall(new Float32Array(queryVec), 5);
 The Python binding uses the same Rust core and on-disk format—not a second implementation.
 
 ```bash
-git clone https://github.com/amar3012005/ICARUS
+git clone https://github.com/singulancelabs/ICARUS
 cd ICARUS/crate/mneme-python
 pip install maturin && maturin develop --release
 ```

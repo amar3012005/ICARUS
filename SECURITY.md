@@ -4,7 +4,7 @@
 
 Please report security issues **privately** — do not open a public issue.
 
-Use GitHub's [private vulnerability reporting](https://github.com/amar3012005/ICARUS/security/advisories/new)
+Use GitHub's [private vulnerability reporting](https://github.com/singulancelabs/ICARUS/security/advisories/new)
 on this repository. Include a description, affected version/commit, and a reproduction if
 you have one. You'll get an acknowledgement, and we'll tell you our assessment and a fix
 timeline once we've reproduced it.

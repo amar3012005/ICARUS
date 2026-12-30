@@ -92,7 +92,7 @@ released or published before these hold.
    exists.
 4. GitHub release, not a draft, marked latest, with the assets from `dist/` (names as in `dist/`). `releases/latest`
    must serve v0.4.0, or it serves v0.3.98:
-   `gh release create v0.4.0 --repo amar3012005/ICARUS --title "ICARUS 0.4.0" --notes-file <notes.md> --latest dist/icarus-darwin-arm64 dist/icarus-darwin-arm64.sha256 dist/icarus-darwin-x64 dist/icarus-darwin-x64.sha256 dist/icarus-linux-x64 dist/icarus-linux-x64.sha256 dist/icarus-linux-arm64 dist/icarus-linux-arm64.sha256 dist/SHA256SUMS dist/SHA256SUMS.minisig`
+   `gh release create v0.4.0 --repo singulancelabs/ICARUS --title "ICARUS 0.4.0" --notes-file <notes.md> --latest dist/icarus-darwin-arm64 dist/icarus-darwin-arm64.sha256 dist/icarus-darwin-x64 dist/icarus-darwin-x64.sha256 dist/icarus-linux-x64 dist/icarus-linux-x64.sha256 dist/icarus-linux-arm64 dist/icarus-linux-arm64.sha256 dist/SHA256SUMS dist/SHA256SUMS.minisig`
    `dist/SHA256SUMS.minisig` is a required asset. The release is created only after the signature verifies (prerequisites above).
 5. Cold check: download `releases/latest/download/<asset>` and its `.sha256`, compare with `dist/SHA256SUMS`, run each
    Linux and macOS binary with `--version` (must print `0.4.0`); the x64 binary must pass `codesign --verify --strict`.
