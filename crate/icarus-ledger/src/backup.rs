@@ -144,7 +144,6 @@ pub(crate) fn create(
     data_key: &[u8],
     skip: &dyn Fn(&str) -> bool,
 ) -> Result<PathBuf> {
-    let names = walk(dir, skip)?;
     let folder = dir.join(DIR);
     private_dir(&folder)?;
     let id = random_id()?;
@@ -154,11 +153,53 @@ pub(crate) fn create(
     let tag: String = id[..4].iter().map(|b| format!("{b:02x}")).collect();
     let path = folder.join(format!("{seconds}-{tag}.icbak"));
     let part = folder.join(format!("{seconds}-{tag}.part"));
-    let key = StoreKey::new(data_key, &id, tenant);
+    write_to(dir, tenant, data_key, skip, &id, &part)?;
+    // A backup that cannot be read back is no backup.
+    read(&part, data_key, tenant, None)?;
+    std::fs::rename(&part, &path)?;
+    files::sync_dir(&folder)?;
+    files::sync_dir(dir)?;
+    Ok(path)
+}
 
-    let mut out = private().open(&part)?;
+/// Write the store of `dir` as an encrypted backup to the new file `out`, read it back, and only
+/// then give it its name. For `icarus export`: the file is never written over, and a partial one
+/// never carries the name.
+pub(crate) fn export(
+    dir: &Path,
+    tenant: &str,
+    data_key: &[u8],
+    skip: &dyn Fn(&str) -> bool,
+    out: &Path,
+) -> Result<()> {
+    let mut part_name = out.as_os_str().to_owned();
+    part_name.push(".part");
+    let part = PathBuf::from(part_name);
+    let id = random_id()?;
+    write_to(dir, tenant, data_key, skip, &id, &part)?;
+    read(&part, data_key, tenant, None)?;
+    std::fs::rename(&part, out)?;
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        files::sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+/// Seal every file of `dir` that `skip` does not leave out into `part`, and sync it.
+fn write_to(
+    dir: &Path,
+    tenant: &str,
+    data_key: &[u8],
+    skip: &dyn Fn(&str) -> bool,
+    id: &[u8; 16],
+    part: &Path,
+) -> Result<()> {
+    let names = walk(dir, skip)?;
+    let key = StoreKey::new(data_key, id, tenant);
+
+    let mut out = private().open(part)?;
     let mut header = MAGIC.to_vec();
-    header.extend_from_slice(&id);
+    header.extend_from_slice(id);
     header.extend_from_slice(&(tenant.len() as u16).to_le_bytes());
     header.extend_from_slice(tenant.as_bytes());
     out.write_all(&header)?;
@@ -211,13 +252,7 @@ pub(crate) fn create(
     out.write_all(MAGIC)?;
     out.sync_all()?;
     drop(out);
-
-    // A backup that cannot be read back is no backup.
-    read(&part, data_key, tenant, None)?;
-    std::fs::rename(&part, &path)?;
-    files::sync_dir(&folder)?;
-    files::sync_dir(dir)?;
-    Ok(path)
+    Ok(())
 }
 
 /// The tenant a backup says it is of. Proven only when it opens with that tenant's key.
