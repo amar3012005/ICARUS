@@ -237,7 +237,7 @@ icarus init                      # choose where the protecting key comes from; p
 icarus key show                  # fingerprint and each tenant's keys
 icarus key rotate --org acme     # new signing key; earlier signatures still verify
 icarus key rewrap --key-source passphrase   # change the passphrase or key source
-icarus verify --org acme         # check records, audit log and rollback anchor
+icarus verify --org acme         # check records and audit log; rollback is found only against the anchor (below)
 icarus audit log --org acme      # who wrote what, when
 icarus anchor export --org acme --out acme-anchor.json   # keep it away from this machine
 icarus server token create --org acme                    # for someone who checks from outside
