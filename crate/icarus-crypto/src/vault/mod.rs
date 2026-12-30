@@ -731,7 +731,13 @@ impl Vault {
     /// second life for the data.
     pub fn ensure_tenant(&mut self, tenant: &str) -> Result<()> {
         self.refresh()?;
-        if self.cache.bundle.tenants.get(tenant).is_some_and(|t| t.erasure.is_some()) {
+        if self
+            .cache
+            .bundle
+            .tenants
+            .get(tenant)
+            .is_some_and(|t| t.erasure.is_some())
+        {
             return Err(erased(tenant));
         }
         if self.cache.bundle.tenants.contains_key(tenant) {
@@ -919,7 +925,13 @@ impl Vault {
     /// store must never make a key that could not be the one it was encrypted with.
     pub fn existing_data_key(&mut self, tenant: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         self.refresh()?;
-        if self.cache.bundle.tenants.get(tenant).is_some_and(|t| t.erasure.is_some()) {
+        if self
+            .cache
+            .bundle
+            .tenants
+            .get(tenant)
+            .is_some_and(|t| t.erasure.is_some())
+        {
             return Err(erased(tenant));
         }
         if !self.cache.bundle.tenants.contains_key(tenant) {
@@ -938,15 +950,26 @@ impl Vault {
     /// SECURITY.md.
     pub fn erase_tenant(&mut self, tenant: &str, message: &[u8]) -> Result<Erasure> {
         self.refresh()?;
-        if let Some(done) = self.cache.bundle.tenants.get(tenant).and_then(|t| t.erasure.clone()) {
+        if let Some(done) = self
+            .cache
+            .bundle
+            .tenants
+            .get(tenant)
+            .and_then(|t| t.erasure.clone())
+        {
             return Ok(done);
         }
         if !self.cache.bundle.tenants.contains_key(tenant) {
-            return Err(Error::Invalid(format!("tenant {tenant} has no keys to erase")));
+            return Err(Error::Invalid(format!(
+                "tenant {tenant} has no keys to erase"
+            )));
         }
         let mut made = None;
         self.change(|kek, loaded, _, bundle, secrets| {
-            let entry = bundle.tenants.get_mut(tenant).ok_or(Error::NotInitialised)?;
+            let entry = bundle
+                .tenants
+                .get_mut(tenant)
+                .ok_or(Error::NotInitialised)?;
             let key = entry
                 .signing_keys
                 .iter()

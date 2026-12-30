@@ -20,7 +20,7 @@ const DAEMON_PROTOCOL = 7;
  * passphrase vault only for a caller that sends the passphrase along. */
 const WRITE_OPERATIONS = new Set([
   'ingest', 'ingest_hivemind', 'save_raw', 'save_intelligent', 'save_structured', 'update_structured',
-  'delete_structured', 'delete_org', 'train_pq', 'compact', 'audit_checkpoint', 'anchor_accept', 'migrate_store',
+  'delete_structured', 'delete_org', 'erase_org', 'export_org', 'train_pq', 'compact', 'audit_checkpoint', 'anchor_accept', 'migrate_store',
 ]);
 
 const TOKEN_FILE = 'daemon.token';

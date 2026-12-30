@@ -388,9 +388,13 @@ pub fn export_tenant(
         let key = signer.data_key(tenant, false)?;
         let folder = data_root.join(tenant);
         drop(shard);
-        backup::export(&folder, tenant, &key, &|name| {
-            ["shard.lock", backup::DIR].contains(&name)
-        }, out)?;
+        backup::export(
+            &folder,
+            tenant,
+            &key,
+            &|name| ["shard.lock", backup::DIR].contains(&name),
+            out,
+        )?;
     }
     let bytes = fs::metadata(out)?.len();
     Ok(Exported {

@@ -134,6 +134,59 @@ altered entry, a removed record and a log cut short are reported by `icarus veri
 `icarus audit verify`. Writes after the last checkpoint rest on ML-DSA alone, and a clean cut of
 both the store and the log back to an earlier write is what the anchor is for.
 
+### Erasure of a tenant (`icarus erase`)
+
+Erasure is crypto-shredding. `icarus erase --org <name>` asks for the name again (typed, or
+`--confirm <name>`) and then, in three steps that can each be repeated:
+
+1. The key vault commits one write: the tenant's data key and its signing secrets are destroyed,
+   every signing key of the tenant is marked inactive, and an erasure record is stored in the vault.
+   The record is signed by the tenant's last signing key. Public keys stay, so the record and every
+   old record still verify.
+2. The record is appended to `keys/erasures.jsonl`, beside the vault. That file is in no store
+   folder, so it survives the erasure. `icarus audit erasures` checks each line against the
+   tenant's public key.
+3. The store's folder is removed and its rollback anchor forgotten.
+
+The record holds the tenant name, the store's id, the number of its last write and the head of its
+audit chain. It holds no memory text, vector, edge or memory name. A tenant that was erased cannot
+be made again: the vault refuses it (`ICARUS_VAULT_ERASED`), so a new store under the same name
+cannot be started with the old key. A crash between the steps is finished by running
+`icarus erase` again; nothing is signed twice. Erasure is refused while another process holds the
+store open (a daemon or a server keeps the key in memory): the CLI stops the daemon first, and a
+handle opened earlier in the same process needs a new command.
+
+`/delete` and the `delete_org` operation are erasures now. They refuse when there is no key vault,
+because then no signed record can be made.
+
+**Export** (`icarus export --org <name> --out <file>`) verifies the whole store first and writes
+nothing if it does not verify. The default file is the sealed backup format: its contents are
+encrypted under the tenant's key, and `icarus export restore` puts it back as an encrypted store.
+`--plaintext` writes each live memory's text, times and links as JSON lines, and only when that flag
+is given. Both files are new and mode 0600, and an export is never written over an existing file.
+
+**What erasure cannot shred:**
+
+- **Copies of `vault.json` made before the erasure still wrap the key.** Anyone who has such a copy
+  and the passphrase, key file or key store entry that was in use then can open the backups, exports
+  and copies of the store that were made under that key. Erasure cannot reach copies that already
+  exist. Keep no old copies of `vault.json`, and keep the passphrase or key file apart from them.
+  Changing the passphrase does not help: an old copy opens with the old one. A test pins this
+  behaviour (`a_copy_of_the_vault_made_before_erasure_still_opens_the_old_key`).
+- **Sealed copies under the old key.** `icarus backup`, `icarus migrate` backups and any copy of a
+  store folder are sealed under the tenant's key. They open only with a vault copy that still holds
+  that key (the point above).
+- **The erasure record itself** names the tenant, the store's id, the last write number and the
+  audit head. That is what an auditor needs; it is not memory content.
+- **Overwriting is not done.** The store files are removed, not overwritten. Flash storage,
+  filesystem journals, snapshots and sync services can keep the bytes. They are sealed under a key
+  that no longer exists.
+- **A copy of the text outside ICARUS** is not reached: an embedding or LLM provider that received
+  the text, a plaintext export made earlier, or an agent that quoted the memory elsewhere keeps it.
+- **A folder removed by hand** is not an erasure: no key is destroyed and no record is made.
+- **Processes that already hold the key.** A process that unlocked the vault before the erasure
+  keeps the key in memory until it exits.
+
 ### Interrupted writes and compaction
 
 Changed data is written as new chunk files, and one rename of the sealed index makes them current.
@@ -227,6 +280,6 @@ or a published `singulance-amr` version, and read `CHANGELOG.md` before upgradin
 ## Handling shard data
 
 - A store is tenant data. It is encrypted, but keep the key apart from any copy of it.
-- Deleted records are **tombstoned, not erased**, until `compact()` reclaims the bytes. If
-  you must guarantee erasure (e.g. a GDPR request), run compaction afterwards and make
-  sure any snapshot taken before it is expired too.
+- Deleted records are **tombstoned, not erased**, until `compact()` reclaims the bytes. To erase
+  a whole tenant use `icarus erase` (see "Erasure of a tenant"): it destroys the tenant's key and
+  logs a signed record. It cannot reach copies of `vault.json` made before it, so expire those too.

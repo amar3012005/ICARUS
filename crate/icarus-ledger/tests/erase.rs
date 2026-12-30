@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use icarus_crypto::vault::{self, Credentials, NewSource, Vault};
 use icarus_ledger::{
-    erase_tenant, erasure_log, export_tenant, restore_backup, AnchorPlace, Error, KeyLocation,
-    encode_erasure, RecordSigner, SignedShard, ERASURE_LOG,
+    encode_erasure, erase_tenant, erasure_log, export_tenant, restore_backup, AnchorPlace, Error,
+    KeyLocation, RecordSigner, SignedShard, ERASURE_LOG,
 };
 use mseg::MemoryInput;
 
@@ -57,7 +57,13 @@ impl World {
         }
     }
     fn vault(&self) -> Vault {
-        Vault::open(&self.keys_dir(), &Credentials::default(), &self.apart(), None).unwrap()
+        Vault::open(
+            &self.keys_dir(),
+            &Credentials::default(),
+            &self.apart(),
+            None,
+        )
+        .unwrap()
     }
     fn open(&self, tenant: &str) -> SignedShard {
         SignedShard::open(&self.data(), tenant, DIM, self.keys(), &mut self.vault()).unwrap()
@@ -104,22 +110,27 @@ fn files_of(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 fn holds(bytes: &[u8], needle: &str) -> bool {
-    bytes
-        .windows(needle.len())
-        .any(|w| w == needle.as_bytes())
+    bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
 /// A signer that refuses everything, for the case where erasure must change nothing.
 struct Refusing;
 
 impl RecordSigner for Refusing {
-    fn signing_key(&mut self, _: &str) -> icarus_ledger::Result<(String, icarus_crypto::sig::Algorithm)> {
+    fn signing_key(
+        &mut self,
+        _: &str,
+    ) -> icarus_ledger::Result<(String, icarus_crypto::sig::Algorithm)> {
         Err(Error::Io("refused".into()))
     }
     fn sign(&mut self, _: &str, _: &[u8]) -> icarus_ledger::Result<icarus_crypto::vault::Signed> {
         Err(Error::Io("refused".into()))
     }
-    fn sign_audit(&mut self, _: &str, _: &[u8]) -> icarus_ledger::Result<icarus_crypto::vault::Signed> {
+    fn sign_audit(
+        &mut self,
+        _: &str,
+        _: &[u8],
+    ) -> icarus_ledger::Result<icarus_crypto::vault::Signed> {
         Err(Error::Io("refused".into()))
     }
     fn sign_checkpoint(&mut self, _: &[u8]) -> icarus_ledger::Result<icarus_crypto::vault::Signed> {
@@ -140,11 +151,23 @@ fn export_verifies_first_and_is_sealed_unless_plaintext_is_asked_for() {
 
     // Default: an encrypted copy. It holds no memory text and opens with the tenant's key.
     let sealed = w.out("acme.icbak");
-    let exported = export_tenant(&w.data(), TENANT, DIM, &w.keys(), &mut vault, &sealed, false).unwrap();
+    let exported = export_tenant(
+        &w.data(),
+        TENANT,
+        DIM,
+        &w.keys(),
+        &mut vault,
+        &sealed,
+        false,
+    )
+    .unwrap();
     assert!(!exported.plaintext);
     assert_eq!(exported.verified, 2);
     let bytes = fs::read(&sealed).unwrap();
-    assert!(!holds(&bytes, SECRET_TEXT), "the sealed export holds memory text");
+    assert!(
+        !holds(&bytes, SECRET_TEXT),
+        "the sealed export holds memory text"
+    );
     let into = w.root.path().join("restored");
     let back = restore_backup(&mut vault, &sealed, &into).unwrap();
     assert_eq!(back, TENANT);
@@ -154,7 +177,8 @@ fn export_verifies_first_and_is_sealed_unless_plaintext_is_asked_for() {
 
     // Plaintext only on the flag: one JSON line per memory, private to the owner.
     let plain = w.out("acme.jsonl");
-    let exported = export_tenant(&w.data(), TENANT, DIM, &w.keys(), &mut vault, &plain, true).unwrap();
+    let exported =
+        export_tenant(&w.data(), TENANT, DIM, &w.keys(), &mut vault, &plain, true).unwrap();
     assert!(exported.plaintext);
     let text = fs::read_to_string(&plain).unwrap();
     assert!(text.contains(SECRET_TEXT));
@@ -163,8 +187,14 @@ fn export_verifies_first_and_is_sealed_unless_plaintext_is_asked_for() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&plain).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(fs::metadata(&sealed).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&plain).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&sealed).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     // An export is never written over.
@@ -201,7 +231,16 @@ fn erasure_destroys_the_key_and_old_backups_no_longer_open() {
 
     // Copies made before the erasure: an encrypted export and the vault file.
     let backup = w.out("before.icbak");
-    export_tenant(&w.data(), TENANT, DIM, &w.keys(), &mut vault, &backup, false).unwrap();
+    export_tenant(
+        &w.data(),
+        TENANT,
+        DIM,
+        &w.keys(),
+        &mut vault,
+        &backup,
+        false,
+    )
+    .unwrap();
     let vault_copy = w.root.path().join("vault-before.json");
     fs::copy(w.keys_dir().join("vault.json"), &vault_copy).unwrap();
 
@@ -227,7 +266,10 @@ fn erasure_destroys_the_key_and_old_backups_no_longer_open() {
     // Nothing can make the tenant again under the old key.
     let recreate = SignedShard::open(&w.data(), TENANT, DIM, w.keys(), &mut vault);
     assert!(recreate.is_err());
-    assert!(!w.dir(TENANT).exists(), "recreating the tenant wrote a store");
+    assert!(
+        !w.dir(TENANT).exists(),
+        "recreating the tenant wrote a store"
+    );
 
     // The other tenant is untouched.
     let mut other = w.open(OTHER);
@@ -265,7 +307,10 @@ fn the_erasure_is_logged_signed_and_holds_no_memory_text() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(w.keys_dir().join(ERASURE_LOG)).unwrap().permissions().mode();
+        let mode = fs::metadata(w.keys_dir().join(ERASURE_LOG))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 
@@ -289,7 +334,9 @@ fn a_crash_after_the_vault_commit_is_finished_by_running_erasure_again() {
         head: [9; 48],
         at: 1,
     };
-    vault.erase_tenant(TENANT, &encode_erasure(&record)).unwrap();
+    vault
+        .erase_tenant(TENANT, &encode_erasure(&record))
+        .unwrap();
     assert!(w.dir(TENANT).exists());
     assert!(!w.keys_dir().join(ERASURE_LOG).exists());
 
@@ -339,7 +386,10 @@ fn names_that_are_not_plain_tenant_names_are_refused() {
     w.work(TENANT);
     let mut vault = w.vault();
     for bad in ["", "../acme", "a/b", "acme.x", "a b"] {
-        assert!(erase_tenant(&w.data(), bad, DIM, &w.keys(), &mut vault).is_err(), "{bad:?}");
+        assert!(
+            erase_tenant(&w.data(), bad, DIM, &w.keys(), &mut vault).is_err(),
+            "{bad:?}"
+        );
     }
     assert!(w.dir(TENANT).exists());
 }

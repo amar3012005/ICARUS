@@ -39,6 +39,7 @@ use mseg::{Filter, Form, Hit, MemoryInput, Segment, Shard, SlotImage, MAX_LAYER,
 use mseg_format::{EDGE_NONE, EDGE_UPDATES, SENTINEL_U32};
 use zeroize::Zeroizing;
 
+pub use anchor::hex as anchor_hex;
 use anchor::Unread;
 pub use anchor::{Anchor, AnchorPlace, AnchorStatus};
 pub use backup::restore_backup;

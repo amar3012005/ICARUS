@@ -453,8 +453,14 @@ fn erasure_destroys_the_tenant_secrets_and_keeps_public_keys() {
 
     // The erased tenant is refused everywhere a key would be made or used.
     assert!(matches!(vault.data_key("alpha"), Err(Error::Erased(_))));
-    assert!(matches!(vault.existing_data_key("alpha"), Err(Error::Erased(_))));
-    assert!(matches!(vault.sign_record("alpha", b"x"), Err(Error::Erased(_))));
+    assert!(matches!(
+        vault.existing_data_key("alpha"),
+        Err(Error::Erased(_))
+    ));
+    assert!(matches!(
+        vault.sign_record("alpha", b"x"),
+        Err(Error::Erased(_))
+    ));
     assert!(matches!(vault.signing_key("alpha"), Err(Error::Erased(_))));
 
     // The other tenant is untouched.
@@ -468,7 +474,10 @@ fn erasure_destroys_the_tenant_secrets_and_keeps_public_keys() {
         reopened.existing_data_key("alpha"),
         Err(Error::Erased(_))
     ));
-    assert_eq!(reopened.erasure_of("alpha").unwrap().unwrap().message, erasure.message);
+    assert_eq!(
+        reopened.erasure_of("alpha").unwrap().unwrap().message,
+        erasure.message
+    );
     assert_ne!(alpha_data[..], beta_data[..]);
 }
 
@@ -501,11 +510,20 @@ fn an_altered_erasure_record_is_refused_and_unknown_tenants_cannot_be_erased() {
     vault.erase_tenant("alpha", b"real").unwrap();
     edit_file(&t.keys(), |file| {
         let mut bundle: Bundle = serde_json::from_str(&file.bundle).unwrap();
-        let record = bundle.tenants.get_mut("alpha").unwrap().erasure.as_mut().unwrap();
+        let record = bundle
+            .tenants
+            .get_mut("alpha")
+            .unwrap()
+            .erasure
+            .as_mut()
+            .unwrap();
         record.message = STANDARD.encode(b"forged");
         file.bundle = serde_json::to_string(&bundle).unwrap();
     });
-    assert!(matches!(Loaded::read(&t.keys(), None), Err(Error::Tampered(_))));
+    assert!(matches!(
+        Loaded::read(&t.keys(), None),
+        Err(Error::Tampered(_))
+    ));
 }
 
 /// The limit, written down as behaviour: a copy of `vault.json` made before the erasure still
@@ -523,7 +541,10 @@ fn a_copy_of_the_vault_made_before_erasure_still_opens_the_old_key() {
     fs::copy(t.keys().join("vault.json"), copy_dir.join("vault.json")).unwrap();
 
     vault.erase_tenant("alpha", b"erased").unwrap();
-    assert!(matches!(vault.existing_data_key("alpha"), Err(Error::Erased(_))));
+    assert!(matches!(
+        vault.existing_data_key("alpha"),
+        Err(Error::Erased(_))
+    ));
 
     let mut old = Vault::open(&copy_dir, &Credentials::default(), &t.apart(), None).unwrap();
     let still = old.existing_data_key("alpha").unwrap().unwrap();

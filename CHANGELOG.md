@@ -15,11 +15,23 @@ RFC, and a spec-lock test enforces it. Entries below are engine, binding and too
 - A missing encrypted chunk file is reported as tampering, not as a disk error.
 
 ### Added
+- `icarus erase --org <name>` erases a tenant for good (crypto-shredding): its data key and signing
+  secrets are destroyed in the vault, a signed erasure record that holds no memory text is logged in
+  `keys/erasures.jsonl` (`icarus audit erasures` lists and checks it), and the store is removed. The
+  tenant cannot be made again with the old key. Erasure resumes after a crash, and refuses while a
+  process holds the store open. SECURITY.md lists what it cannot shred.
+- `icarus export --org <name> --out <file>` writes a store to a new file after verifying it. Sealed
+  under the tenant's key by default; `--plaintext` (mode 0600) writes the memories' text as JSON
+  lines. `icarus export restore <file> --into <folder>` puts a sealed export back.
 - `icarus server`: lets someone outside the machine check a store over TLS 1.3 with the hybrid
   X25519MLKEM768 key exchange only. Tokens are per tenant, expire and can be revoked. It also
   keeps the rollback anchor as a witness (`icarus anchor push`, `icarus anchor witness`).
 
 ### Breaking
+- **`/delete` and the `delete_org` operation erase the tenant** (a signed erasure record, its key
+  destroyed). They used to remove the folder with no record, and now refuse when there is no key
+  vault. Use `icarus erase --org <name>` from the command line.
+- The key vault format gains an optional `erasure` entry per tenant. Vaults without it read as before.
 - Building from source now needs **Rust 1.89+** (was 1.77+).
 - The Python wheel now needs **Python 3.9+** (`abi3-py39`, was 3.8), after the move to pyo3 0.30.
 - **Run `icarus init` before saving.** Keys are no longer generated on first use.
