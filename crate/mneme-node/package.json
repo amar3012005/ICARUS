@@ -76,13 +76,6 @@
   "devDependencies": {
     "@napi-rs/cli": "^2.18.4"
   },
-  "optionalDependencies": {
-    "singulance-amr-darwin-arm64": "0.1.0",
-    "singulance-amr-darwin-x64": "0.1.0",
-    "singulance-amr-linux-arm64-gnu": "0.1.0",
-    "singulance-amr-linux-x64-gnu": "0.1.0",
-    "singulance-amr-win32-x64-msvc": "0.1.0"
-  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
     "sql.js": "^1.13.0",
