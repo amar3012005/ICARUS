@@ -230,13 +230,18 @@ Exit status: 0 verified and not older than the anchor, 1 cannot be read or conte
 2 altered or damaged, 3 rolled back, 4 wrong or missing fingerprint, 5 verified but rollback not
 checked. Run it on a stopped store or a copy. It decrypts about 1 MB a second, and takes about a
 minute to derive a key from a passphrase. It passes NIST's ACVP signature-verification vectors for
-the sets it uses, and the published vectors of RFC 8452 and RFC 9106 (in `verifier/testdata/` and
-its tests). That is a correctness test, not an audit or a validation.
+the sets it uses, and the published vectors of RFC 8452 (in `verifier/testdata/`) and of RFC 9106 (in
+`verifier/test_icarus_verify.py`). That is a correctness test, not an audit or a validation.
 
 ### The server
 
 `icarus server start --cert <file> --key <file>` lets someone who is not on the machine check a
-store. It runs from your own files with your own vault. It speaks TLS 1.3 with the hybrid key
+store. It runs from your own files with your own vault. `icarus server setup --org <name>` does the
+steps around it in one command: it makes a self-signed certificate when none is given, makes one verify
+token for that tenant and starts the server (`--no-start` stops before listening). A certificate made
+that way is kept in the server folder with its key in plain text, mode 0600: it identifies the server
+and protects nothing in the memory store, but whoever can read that key can impersonate the server to
+clients that trust that certificate. Protect the server folder like the keys. It speaks TLS 1.3 with the hybrid key
 exchange X25519MLKEM768 and nothing else, using the OpenSSL that comes with Node (3.5 or newer),
 and it does not start where that is missing. There is no unencrypted mode. **Its certificate is an
 ordinary one (not post-quantum):** the key exchange protects recorded traffic against a future

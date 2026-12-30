@@ -51,6 +51,9 @@ What it does not do: no third-party audit, no FIPS certification, no protection 
 - `icarus export --org <name> --out <file>` writes a store to a new file after verifying it. Sealed
   under the tenant's key by default; `--plaintext` (mode 0600) writes the memories' text as JSON
   lines. `icarus export restore <file> --into <folder>` puts a sealed export back.
+- `icarus server setup --org <name>`: one command that makes a self-signed certificate when none is
+  given, makes one verify token for the tenant and starts the server (`--no-start` stops before listening).
+  The setup prompt for an AI agent is in `docs/SERVER_SETUP_PROMPT.md`.
 - `icarus server`: lets someone outside the machine check a store over TLS 1.3 with the hybrid
   X25519MLKEM768 key exchange only. Tokens are per tenant, expire and can be revoked. It also
   keeps the rollback anchor as a witness (`icarus anchor push`, `icarus anchor witness`).

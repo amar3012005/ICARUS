@@ -134,7 +134,9 @@ processes. Supported clients are Codex, Claude Code, and Cursor.
 ### Verify a downloaded release
 
 `/update` validates the release checksum before replacing its executable. For a manual download,
-verify both the checksum and the build provenance (available for v0.3.60 and later):
+verify the checksum. For v0.3.60 to v0.3.98 the build provenance is also available. For 0.2.0 the
+provenance attestation exists only once the GitHub release workflow has run for it; until then check
+the maintainer's signature on `SHA256SUMS` (see `scripts/release-checksums.sh`):
 
 ```bash
 shasum -a 256 -c icarus-darwin-arm64.sha256
@@ -197,7 +199,9 @@ ICARUS provides a single MCP second-brain toolkit: `icarus({action:"discover",ar
 
 ## The performance profile
 
-Real `bge-m3` embeddings compared with Qdrant 1.18.2. Every number has a reproduction path—see
+Real `bge-m3` embeddings compared with Qdrant 1.18.2. These figures were measured on the engine before
+signing and encryption (CLI v0.3.x); the measured figures for 0.2.0, with signing and encryption on, are in
+[`BENCHMARKS.md`](./BENCHMARKS.md). Every number has a reproduction path—see
 [`BENCHMARKS.md`](./BENCHMARKS.md) for machine details, methodology, and limitations.
 
 | Benchmark @ 1M vectors | ICARUS | Qdrant |
@@ -211,19 +215,19 @@ Real `bge-m3` embeddings compared with Qdrant 1.18.2. Every number has a reprodu
 
 ## Post-quantum security
 
-> Signing, keys and the audit log are in the source on `main`; the released CLI v0.3.98 does not include them yet.
+> Signing, keys and the audit log are in CLI 0.2.0 (prepared, not yet published). The released CLI v0.3.98 does not include them.
 
-Every memory ICARUS writes is signed by default, on both managed and self-host deployments — not a toggle, not a paid tier. Full design and numbers: [singulancelabs.com/research/post-quantum-cryptography](https://singulancelabs.com/research/post-quantum-cryptography).
+Every memory ICARUS writes is signed by default, in every install — not a toggle, not a paid tier. ICARUS has no hosted server: the server is one you run yourself with `icarus server`. Full design and numbers: [singulancelabs.com/research/post-quantum-cryptography](https://singulancelabs.com/research/post-quantum-cryptography).
 
 | Surface | Post-quantum mechanism | Standard |
 |:--|:--|:--|
 | Memory writes | ML-DSA-65 signature per memory, on by default | FIPS 204 (lattice) |
 | At rest | Store files, write log and backups sealed with AES-256-GCM-SIV | RFC 8452, 256-bit keys |
 | Transport | [The server](SECURITY.md#the-server) speaks TLS 1.3 with the hybrid X25519MLKEM768 key exchange only; its certificate is classical | FIPS 203 (lattice KEM) |
-| Audit trail | Hash-chained, append-only, SLH-DSA-SHA2-256s checkpoints | FIPS 205 (hash-based) |
+| Audit trail | Hash-chained and signed, tamper-evident; SLH-DSA-SHA2-256s checkpoints | FIPS 205 (hash-based) |
 | Verification | `/api/security/pqc` is public; `/verify-memory` and `/audit-verify` need a token of the tenant | — |
 
-- **Keys.** Secret keys are stored only encrypted, never in the database.
+- **Keys.** Secret keys are stored only wrapped by a key-encryption key, never in the clear.
 - **At rest.** No file of a store holds readable memory content ([what stays visible](SECURITY.md#encryption-at-rest)).
 
 ### Keys: run `icarus init` once
@@ -239,6 +243,16 @@ icarus anchor export --org acme --out acme-anchor.json   # keep it away from thi
 icarus server token create --org acme                    # for someone who checks from outside
 icarus server start --cert cert.pem --key key.pem        # port 8443, this machine only unless --host
 ```
+
+To run the server in one step, after `icarus init`:
+
+```bash
+icarus server setup --org acme --host 203.0.113.10       # makes a self-signed certificate and a token, then starts
+icarus server setup --org acme --cert cert.pem --key key.pem --no-start   # your own certificate; prepare only
+```
+
+The token is shown once. Its certificate is an ordinary one, so a client must trust it by its file,
+and only a client that offers the hybrid key exchange (`X25519MLKEM768`) connects.
 
 Nothing can be saved or read before `icarus init`; keys are never made silently. The vault lives in
 `~/.icarus/keys` and is protected by one of:
