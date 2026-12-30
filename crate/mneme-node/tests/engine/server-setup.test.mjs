@@ -3,6 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { X509Certificate } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
@@ -14,8 +15,7 @@ import { initTestKeys } from '../helpers/test-keys.mjs';
 const CLI = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'mneme-cli.js');
 const PQ = 'X25519MLKEM768';
 const hasGroup = () => { try { tls.createSecureContext({ ecdhCurve: PQ }); return true; } catch (_) { return false; } };
-const hasOpenssl = spawnSync('openssl', ['version']).status === 0;
-const skip = !hasOpenssl ? 'no openssl command' : hasGroup() ? false : `this Node has no ${PQ}`;
+const skip = hasGroup() ? false : `this Node has no ${PQ}`;
 
 const home = mkdtempSync(join(tmpdir(), 'icarus-setup-'));
 const env = { ...process.env, ICARUS_HOME: home, NO_COLOR: '1', ICARUS_SERVER_TOKEN: '', ICARUS_ROOT_FINGERPRINT: '',
@@ -83,9 +83,11 @@ test('setup makes a self-signed certificate and a key only the owner can read', 
   assert.match(r.stdout, /self-signed, made now/);
   assert.ok(existsSync(certPath) && existsSync(keyPath));
   assert.equal(statSync(keyPath).mode & 0o777, 0o600, 'the key is readable by its owner only');
-  const x509 = spawnSync('openssl', ['x509', '-in', certPath, '-noout', '-text'], { encoding: 'utf8' }).stdout;
-  assert.match(x509, /IP Address:127\.0\.0\.1/);
-  assert.match(x509, /DNS:localhost/);
+  // Read and checked by node:crypto alone: no openssl command is needed to read the certificate.
+  const x509 = new X509Certificate(readFileSync(certPath));
+  assert.match(x509.subjectAltName, /IP Address:127\.0\.0\.1/);
+  assert.match(x509.subjectAltName, /DNS:localhost/);
+  assert.equal(x509.verify(x509.publicKey), true, 'the certificate is signed by its own key');
 });
 
 test('a second setup keeps the certificate it made before', { skip }, () => {

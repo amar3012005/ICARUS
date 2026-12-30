@@ -24,6 +24,7 @@
     "daemon-client.js",
     "server.js",
     "server-tokens.js",
+    "self-signed-cert.js",
     "telemetry.js",
     "graph.js",
     "graph-native.js",

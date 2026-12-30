@@ -5,7 +5,7 @@
 //
 // Every check runs in a short-lived process of its own: it reads what is on disk now, and the
 // store is locked only while it runs, so writers on the same machine are not shut out.
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const https = require('https');
 const net = require('net');
@@ -13,6 +13,7 @@ const path = require('path');
 const tls = require('tls');
 const tokens = require('./server-tokens.js');
 const keys = require('./keys.js');
+const { makeSelfSignedCertificate } = require('./self-signed-cert.js');
 
 const PQ_GROUP = 'X25519MLKEM768';
 const DEFAULT_PORT = 8443;
@@ -454,17 +455,13 @@ function prepareTls({ cert, key, host = '127.0.0.1', days = 365 } = {}) {
   const keyPath = path.join(dir, 'key.pem');
   if (fs.existsSync(certPath) && fs.existsSync(keyPath)) return { cert: certPath, key: keyPath, generated: false };
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const sans = ['DNS:localhost', 'IP:127.0.0.1'];
-  if (!['127.0.0.1', 'localhost', '0.0.0.0', '::', '::1'].includes(host)) {
-    sans.push(net.isIP(host) ? `IP:${host}` : `DNS:${host}`);
-  }
-  const made = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
-    '-keyout', keyPath, '-out', certPath, '-days', String(days), '-subj', '/CN=icarus-server',
-    '-addext', `subjectAltName=${sans.join(',')}`], { encoding: 'utf8' });
-  if (made.error && made.error.code === 'ENOENT') {
-    throw new Error('openssl is not installed, so no certificate can be made: install it, or pass --cert <file> --key <file>');
-  }
-  if (made.status !== 0) throw new Error(`openssl could not make the certificate: ${String(made.stderr || '').trim().slice(0, 300)}`);
+  const hosts = ['localhost', '127.0.0.1'];
+  if (!['127.0.0.1', 'localhost', '0.0.0.0', '::', '::1'].includes(host)) hosts.push(host);
+  // Made in this process (self-signed-cert.js): no openssl command is needed, so setup works on a
+  // machine with LibreSSL or none at all.
+  const { certPem, keyPem } = makeSelfSignedCertificate({ hosts, days });
+  fs.writeFileSync(certPath, certPem, { mode: 0o644 });
+  fs.writeFileSync(keyPath, keyPem, { mode: 0o600 });
   fs.chmodSync(keyPath, 0o600);
   return { cert: certPath, key: keyPath, generated: true };
 }

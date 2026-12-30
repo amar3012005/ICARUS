@@ -15,6 +15,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import tls from 'node:tls';
 import { initTestKeys } from '../helpers/test-keys.mjs';
+import { makeSelfSignedCertificate } from '../../self-signed-cert.js';
 
 const CLI = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'mneme-cli.js');
 const PQ = 'X25519MLKEM768';
@@ -25,11 +26,12 @@ const RUN = process.env.ICARUS_TEST_BIN ? [process.env.ICARUS_TEST_BIN] : [proce
 const certDir = mkdtempSync(join(tmpdir(), 'icarus-tls-'));
 const CERT = join(certDir, 'cert.pem');
 const KEY = join(certDir, 'key.pem');
-const made = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
-  '-keyout', KEY, '-out', CERT, '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost'], { encoding: 'utf8' });
+// Made in this process, with no openssl command (the same code `icarus server setup` uses).
+const made = makeSelfSignedCertificate({ hosts: ['127.0.0.1', 'localhost'], days: 1 });
+writeFileSync(CERT, made.certPem);
+writeFileSync(KEY, made.keyPem, { mode: 0o600 });
 const hasGroup = () => { try { tls.createSecureContext({ ecdhCurve: PQ }); return true; } catch (_) { return false; } };
-const skip = made.status !== 0 ? 'no openssl command to make a test certificate'
-  : hasGroup() ? false : `this Node has no ${PQ}`;
+const skip = hasGroup() ? false : `this Node has no ${PQ}`;
 
 const home = mkdtempSync(join(tmpdir(), 'icarus-server-'));
 const env = { ...process.env, ICARUS_HOME: home, NO_COLOR: '1', ICARUS_SERVER_TOKEN: '', ICARUS_ROOT_FINGERPRINT: '',
