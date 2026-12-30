@@ -1,6 +1,10 @@
 // The server, run the way a person runs it, and asked the way a stranger would: only the hybrid
 // post-quantum key exchange connects, a token opens its own tenant and nothing else, and a
 // revoked, expired or forged token opens nothing.
+//
+// Rate limits are counted per server process and per address. Each test that counts refused
+// tokens starts a server of its own, so the counts do not depend on loopback addresses other than
+// 127.0.0.1: macOS has no 127.0.0.2 or 127.0.0.3 to bind to without an alias (F11).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -34,10 +38,25 @@ const cli = (args, extra = {}) => spawnSync(RUN[0], [...RUN.slice(1), ...args], 
 const ok = (args, extra) => { const r = cli(args, extra); assert.equal(r.status, 0, `${args.join(' ')}\n${r.stdout}${r.stderr}`); return r.stdout; };
 const tokenFor = (org, ...more) => /icarus_[0-9a-f]{16}_[0-9a-f]{64}/.exec(ok(['server', 'token', 'create', '--org', org, ...more]))[0];
 
-let server;
-let port;
-let serverLog = '';
 const tokens = {};
+const started = [];
+let port;
+
+/** A server of its own: its own counters. Resolves with its port and its log so far. */
+function startServer() {
+  return new Promise((done, fail) => {
+    const proc = spawn(RUN[0], [...RUN.slice(1), 'server', 'start', '--cert', CERT, '--key', KEY, '--port', '0'], { cwd: home, env });
+    const handle = { proc, log: '', port: 0 };
+    started.push(handle);
+    const timer = setTimeout(() => fail(new Error(`the server did not start: ${handle.log}`)), 30_000);
+    proc.stderr.on('data', (d) => {
+      handle.log += d;
+      const at = /listening on https:\/\/127\.0\.0\.1:(\d+)/.exec(handle.log);
+      if (at) { clearTimeout(timer); handle.port = Number(at[1]); done(handle); }
+    });
+    proc.on('exit', (code) => fail(new Error(`the server ended with ${code}: ${handle.log}`)));
+  });
+}
 
 before(async () => {
   if (skip) return;
@@ -50,31 +69,23 @@ before(async () => {
   tokens.alpha = tokenFor('alpha');
   tokens.beta = tokenFor('beta');
   tokens.witness = tokenFor('alpha', '--role', 'witness');
-  server = spawn(RUN[0], [...RUN.slice(1), 'server', 'start', '--cert', CERT, '--key', KEY, '--port', '0'], { cwd: home, env });
-  port = await new Promise((done, fail) => {
-    const timer = setTimeout(() => fail(new Error(`the server did not start: ${serverLog}`)), 30_000);
-    server.stderr.on('data', (d) => {
-      serverLog += d;
-      const at = /listening on https:\/\/127\.0\.0\.1:(\d+)/.exec(serverLog);
-      if (at) { clearTimeout(timer); done(Number(at[1])); }
-    });
-    server.on('exit', (code) => fail(new Error(`the server ended with ${code}: ${serverLog}`)));
-  });
+  const main = await startServer();
+  port = main.port;
 });
 
 after(() => {
-  server?.kill();
+  for (const handle of started) handle.proc.kill();
   cli(['daemon', 'stop']); // the saves started one for this home
   rmSync(home, { recursive: true, force: true });
   rmSync(certDir, { recursive: true, force: true });
 });
 
-/** One request. `from` picks the loopback address to come from, so limits do not pile up. */
-function request(path, { token, method = 'GET', body, group = PQ, maxVersion, from, headers = {} } = {}) {
+/** One request. `at` picks the server (its port), default the one the suite started. */
+function request(path, { token, method = 'GET', body, group = PQ, maxVersion, at = port, headers = {} } = {}) {
   return new Promise((done, fail) => {
     const data = body === undefined ? null : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
-    const req = https.request({ host: '127.0.0.1', port, path, method, agent: false, ca: readFileSync(CERT),
-      ecdhCurve: group, ...(maxVersion ? { maxVersion, minVersion: maxVersion } : {}), ...(from ? { localAddress: from } : {}),
+    const req = https.request({ host: '127.0.0.1', port: at, path, method, agent: false, ca: readFileSync(CERT),
+      ecdhCurve: group, ...(maxVersion ? { maxVersion, minVersion: maxVersion } : {}),
       headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(data ? { 'content-length': data.length } : {}), ...headers },
     }, (res) => {
       let text = '';
@@ -111,7 +122,7 @@ test('verify-memory and audit-verify answer with a token and refuse without one'
     assert.equal(answer.body.signed, true);
     assert.equal(answer.body.valid, true);
     assert.doesNotMatch(answer.text, /MARKER/);
-    assert.equal((await request(path, { method: 'POST', body: { slot_id: 0 }, from: '127.0.0.2' })).status, 401);
+    assert.equal((await request(path, { method: 'POST', body: { slot_id: 0 } })).status, 401);
   }
   for (const path of ['/audit-verify', '/api/security/audit-verify']) {
     const answer = await request(path, { token: tokens.alpha });
@@ -120,7 +131,7 @@ test('verify-memory and audit-verify answer with a token and refuse without one'
     assert.equal(answer.body.verified, 2);
     assert.doesNotMatch(answer.text, /MARKER/);
     assert.ok(!answer.text.includes(home), 'no path of this machine in the answer');
-    const refused = await request(path, { from: '127.0.0.2' });
+    const refused = await request(path);
     assert.equal(refused.status, 401);
     assert.equal(refused.headers['www-authenticate'], 'Bearer');
   }
@@ -151,20 +162,36 @@ test('a token reads its own tenant and no other, whatever the request says', { s
   assert.ok(!existsSync(join(home, 'data', 'ghost')));
 });
 
+test('a slot past the end of the store answers 404', { skip }, async () => {
+  // Alpha has two records, slots 0 and 1: slot 999 is past the end, and the answer is not a fault.
+  for (const path of ['/verify-memory', '/api/security/verify-memory']) {
+    const past = await request(path, { token: tokens.alpha, method: 'POST', body: { slot_id: 999 } });
+    assert.equal(past.status, 404, past.text);
+    assert.equal(past.body.error, 'slot_not_found');
+    assert.doesNotMatch(past.text, /MARKER|no such slot|\/|\\/);
+  }
+  const edge = await verify(tokens.alpha, 0xffffffff);
+  assert.equal(edge.status, 404, edge.text);
+  // A slot that exists still answers.
+  assert.equal((await verify(tokens.alpha, 1)).status, 200);
+});
+
 test('a revoked, expired, forged or altered token is refused', { skip }, async () => {
-  const from = '127.0.0.3';
+  // A server of its own, so that its refused tokens are counted apart from the other tests.
+  const alt = await startServer();
+  const at = alt.port;
   const revoked = tokenFor('alpha');
-  assert.equal((await audit(revoked)).status, 200);
+  assert.equal((await audit(revoked, { at })).status, 200);
   ok(['server', 'token', 'revoke', revoked.split('_')[1]]);
-  assert.equal((await audit(revoked, { from })).status, 401, 'revoked, without a restart');
+  assert.equal((await audit(revoked, { at })).status, 401, 'revoked, without a restart');
 
   const short = tokenFor('alpha', '--days', '0.0001'); // under nine seconds
-  assert.equal((await audit(short)).status, 200);
+  assert.equal((await audit(short, { at })).status, 200);
   await new Promise((r) => setTimeout(r, 9500));
-  assert.equal((await audit(short, { from })).status, 401, 'expired');
+  assert.equal((await audit(short, { at })).status, 401, 'expired');
 
   const wrongSecret = tokens.alpha.slice(0, -1) + (tokens.alpha.endsWith('0') ? '1' : '0');
-  assert.equal((await audit(wrongSecret, { from })).status, 401);
+  assert.equal((await audit(wrongSecret, { at })).status, 401);
 
   // Someone who can write the token file cannot make their token open another tenant.
   const file = join(home, 'server', 'tokens.json');
@@ -172,9 +199,9 @@ test('a revoked, expired, forged or altered token is refused', { skip }, async (
   const edited = JSON.parse(kept);
   edited.tokens.find((e) => e.id === tokens.beta.split('_')[1]).org = 'alpha';
   writeFileSync(file, JSON.stringify(edited));
-  assert.equal((await audit(tokens.beta, { from })).status, 401, 'edited entry');
+  assert.equal((await audit(tokens.beta, { at })).status, 401, 'edited entry');
   writeFileSync(file, kept);
-  assert.equal((await audit(tokens.beta)).status, 200);
+  assert.equal((await audit(tokens.beta, { at })).status, 200);
   assert.ok(!kept.includes(tokens.alpha.split('_')[2]), 'the file holds no token');
 
   // The roles do not stand in for each other.
@@ -182,23 +209,28 @@ test('a revoked, expired, forged or altered token is refused', { skip }, async (
   assert.equal((await request('/api/security/anchor', { token: tokens.alpha })).status, 403);
 });
 
-test('bad requests are refused and repeated failures are rate limited', { skip }, async () => {
+test('bad requests are refused, and repeated refused tokens are rate limited', { skip }, async () => {
   assert.equal((await request('/verify-memory', { token: tokens.alpha, method: 'POST', body: 'not json' })).status, 400);
   assert.equal((await verify(tokens.alpha, -1)).status, 400);
   assert.equal((await verify(tokens.alpha, 'x')).status, 400);
   assert.equal((await request('/verify-memory', { token: tokens.alpha, method: 'POST', body: 'x'.repeat(5000) })).status, 413);
   assert.equal((await request('/verify-memory', { token: tokens.alpha })).status, 405);
-  const from = '127.0.0.9';
+
+  // Its own server: ten refused tokens from 127.0.0.1, then the eleventh waits.
+  const alt = await startServer();
+  const at = alt.port;
   const guess = `icarus_${'0'.repeat(16)}_${'0'.repeat(64)}`;
-  for (let i = 0; i < 10; i += 1) assert.equal((await audit(guess, { from })).status, 401, `guess ${i}`);
-  const limited = await audit(guess, { from });
+  for (let i = 0; i < 10; i += 1) assert.equal((await audit(guess, { at })).status, 401, `guess ${i}`);
+  const limited = await audit(guess, { at });
   assert.equal(limited.status, 429);
   assert.equal(limited.headers['retry-after'], '60');
-  // From then on even a good token from that address waits, and others are not affected.
-  assert.equal((await audit(tokens.alpha, { from })).status, 429);
-  assert.equal((await audit(tokens.alpha)).status, 200);
-  assert.ok(!serverLog.includes(tokens.alpha.split('_')[2]));
-  assert.match(serverLog, /without a valid token/);
+  assert.equal((await audit(guess, { at })).status, 429, 'the next refused token waits too');
+  // Ten refused tokens do not lock out the health check or a good token from the same address (F11).
+  assert.deepEqual((await request('/health', { at })).body, { service: 'icarus-server', ok: true });
+  assert.equal((await audit(tokens.alpha, { at })).status, 200, 'a valid token is answered');
+  assert.equal((await verify(tokens.alpha, 0, { at })).status, 200, 'verify with a valid token is answered');
+  assert.ok(!alt.log.includes(tokens.alpha.split('_')[2]));
+  assert.match(alt.log, /without a valid token/);
 });
 
 test('the witness keeps the newest anchor and the client sees a rollback', { skip }, async () => {

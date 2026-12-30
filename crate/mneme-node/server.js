@@ -324,7 +324,7 @@ function createServer({ cfg, cert, key, limits = {} }) {
 
   async function handle(req, res) {
     const address = req.socket.remoteAddress || 'unknown';
-    if (failures.full(address) || !addresses.hit(address)) throw new Refusal(429, 'too_many_requests');
+    if (!addresses.hit(address)) throw new Refusal(429, 'too_many_requests');
     const methods = routes.get(String(req.url).split('?')[0]);
     if (!methods) throw new Refusal(404, 'not_found');
     if (!Object.hasOwn(methods, req.method)) throw new Refusal(405, 'method_not_allowed');
@@ -334,6 +334,9 @@ function createServer({ cfg, cert, key, limits = {} }) {
       const bearer = /^Bearer (\S+)$/.exec(req.headers.authorization || '')?.[1];
       caller = bearer ? tokens.authenticate(bearer) : null;
       if (!caller) {
+        // Refused tokens from an address stop only further refused tokens from it: its health
+        // check and its good tokens are answered as before (F11).
+        if (failures.full(address)) throw new Refusal(429, 'too_many_requests');
         failures.hit(address);
         log(`a request from ${address} without a valid token was refused`);
         throw new Refusal(401, 'token_refused');
@@ -436,5 +439,5 @@ function witnessRequest(serverUrl, { method = 'GET', token, anchor, ca } = {}) {
 
 module.exports = {
   PQ_GROUP, DEFAULT_PORT, LIMITS, tlsSettings, algorithms, createServer, start, worker,
-  witness, resetWitness, witnessRequest, redact,
+  witness, resetWitness, witnessRequest, redact, parseAnchor, readJson,
 };
