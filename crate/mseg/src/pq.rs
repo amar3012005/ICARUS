@@ -17,7 +17,7 @@ use crate::segment::Segment;
 /// code = the frozen `vector_pq` size). For other dims we fall back to the largest M ≤ 128 that
 /// divides `dim` (still ≤ 128-byte code).
 fn pick_m(dim: usize) -> usize {
-    if dim % 128 == 0 {
+    if dim.is_multiple_of(128) {
         128
     } else {
         (1..=128)
