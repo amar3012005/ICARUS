@@ -110,15 +110,16 @@ jobs:
         working-directory: crate/mneme-node
         run: npm install
 
-      # The CLI's own tests, on the real build machine, before anything is published. A
-      # release that ships a red test suite is not a release.
-      - name: Node tests
-        working-directory: crate/mneme-node
-        run: npm test
-
       - name: Build native addon
         working-directory: crate/mneme-node
         run: npx napi build --release --target ${{ matrix.target }}
+
+      # The CLI's own tests, on the real build machine, before anything is published. A
+      # release that ships a red test suite is not a release. They load the addon built above:
+      # a clean checkout has none, so they cannot run before it.
+      - name: Node tests
+        working-directory: crate/mneme-node
+        run: npm test
 
       # The app-server harness route lives in the Rust native addon, not in the Bun/TUI layer.
       # Exercise the real CLI -> addon -> fake Codex JSON-RPC boundary after this platform's
