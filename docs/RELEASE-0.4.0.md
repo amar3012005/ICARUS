@@ -38,7 +38,7 @@ committed at `release/icarus-release.pub`. The private key is never in the repos
    `SHA256SUMS` and `SHA256SUMS.minisig`. It must be the latest release, or `releases/latest` serves v0.3.98.
 3. Cold-check: download `releases/latest/download/icarus-<platform>` and its `.sha256` for each built platform,
    verify the hash and run `--version` (must print `0.4.0`).
-4. npm, engine package: from a clean checkout, `npx napi create-npm-dirs`, `npx napi artifacts --dir artifacts`,
+4. npm, engine package: from a clean checkout, `npx napi create-npm-dir -t .` (one package dir per platform in `napi.triples`), `npx napi artifacts --dir artifacts`,
    then `npx napi prepublish -t npm --skip-gh-release` with the owner's npm token. Publish from a clean checkout so
    that no local `singulance-amr.node` goes into the root package.
 5. Update README "publish pending" wording to the published state.

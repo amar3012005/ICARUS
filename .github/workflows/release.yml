@@ -74,7 +74,7 @@ jobs:
           path: crate/mneme-node/artifacts
       - name: Assemble per-platform packages
         run: |
-          npx napi create-npm-dirs
+          npx napi create-npm-dir -t .
           npx napi artifacts --dir artifacts
           ls -R npm || true
       - name: Publish (per-platform sub-packages + main)
