@@ -5,7 +5,7 @@
 //! authority, and persists bounded lifecycle facts.
 
 use super::*;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -17,14 +17,31 @@ fn write_message(writer: &mut ChildStdin, message: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The most bytes one message line may hold, its newline included. A child that sends more,
+/// or never sends a newline, is refused rather than buffered without bound.
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads one newline-terminated JSON-RPC line. A line longer than `MAX_MESSAGE_BYTES` is refused
+/// once the cap is passed, so the reader never holds more than one byte past the cap. A refusal
+/// leaves the stream mid-line: the caller ends the session rather than resynchronising.
 fn read_message(reader: &mut impl BufRead) -> Result<Value> {
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
+    let mut line = Vec::new();
+    // One byte past the cap tells a line of exactly the cap apart from a longer one.
+    let read = reader
+        .by_ref()
+        .take(MAX_MESSAGE_BYTES as u64 + 1)
+        .read_until(b'\n', &mut line)?;
+    if read == 0 {
         return Err(HarnessError::invalid(
             "Codex app-server closed stdout before the managed turn completed",
         ));
     }
-    serde_json::from_str(&line).map_err(HarnessError::from)
+    if line.len() > MAX_MESSAGE_BYTES {
+        return Err(HarnessError::invalid(format!(
+            "Codex app-server message exceeds {MAX_MESSAGE_BYTES} bytes without its end"
+        )));
+    }
+    serde_json::from_slice(&line).map_err(HarnessError::from)
 }
 
 fn response_matches(message: &Value, expected: i64) -> bool {
@@ -433,5 +450,66 @@ mod fuzz_line_parser {
             read_message(&mut &b""[..]).is_err(),
             "an empty stream is refused"
         );
+    }
+}
+
+#[cfg(test)]
+mod line_cap {
+    //! `read_message` takes at most `MAX_MESSAGE_BYTES` (plus one byte to see the end) from a
+    //! child that never sends a newline, and refuses the line; a line of exactly the cap reads.
+    use super::*;
+    use std::io::{self, Cursor};
+
+    /// A child that never sends a newline: it writes `x` forever and counts what was taken.
+    struct Endless {
+        taken: usize,
+    }
+
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(b'x');
+            self.taken += buf.len();
+            Ok(buf.len())
+        }
+    }
+
+    /// One JSON line of exactly `total` bytes, its newline included.
+    fn line_of(total: usize) -> Vec<u8> {
+        // `{"s":"` is 6 bytes, `"}` is 2, the newline is 1.
+        let mut line = Vec::with_capacity(total);
+        line.extend_from_slice(br#"{"s":""#);
+        line.extend(std::iter::repeat(b'a').take(total - 9));
+        line.extend_from_slice(br#""}"#);
+        line.push(b'\n');
+        assert_eq!(line.len(), total);
+        line
+    }
+
+    #[test]
+    fn a_line_without_its_end_is_refused_at_the_cap() {
+        let mut reader = BufReader::with_capacity(8 * 1024, Endless { taken: 0 });
+        let err = read_message(&mut reader).expect_err("an endless line is refused");
+        assert!(err.to_string().contains("without its end"), "{err}");
+        let taken = reader.get_ref().taken;
+        assert!(
+            taken <= MAX_MESSAGE_BYTES + 1 + 8 * 1024,
+            "the reader took {taken} bytes from the child"
+        );
+    }
+
+    #[test]
+    fn a_line_of_exactly_the_cap_is_read() {
+        let value = read_message(&mut Cursor::new(line_of(MAX_MESSAGE_BYTES)))
+            .expect("a line of exactly the cap reads");
+        assert_eq!(
+            value["s"].as_str().map(str::len),
+            Some(MAX_MESSAGE_BYTES - 9)
+        );
+    }
+
+    #[test]
+    fn a_line_one_byte_past_the_cap_is_refused() {
+        let line = line_of(MAX_MESSAGE_BYTES + 1);
+        assert!(read_message(&mut Cursor::new(line)).is_err());
     }
 }
