@@ -58,10 +58,19 @@ pub fn append_text(region: &mut Vec<u8>, text: &[u8]) -> Result<TextRef> {
     })
 }
 
-/// Decompress the block referenced by `r` out of `region`. Bounds-checked.
+/// Decompress the block referenced by `r` out of `region`. Bounds-checked. The raw length comes
+/// from disk too: it is refused above the cap, and the block must decode to exactly that length,
+/// so a corrupt reference never yields shorter text without an error.
 pub fn read_text(region: &[u8], r: TextRef) -> Result<Vec<u8>> {
     if r.is_empty() {
         return Ok(Vec::new());
+    }
+    let raw = r.text_len_raw as usize;
+    if raw > MAX_TEXT_BYTES {
+        return Err(MsegError::TextTooLarge {
+            len: raw,
+            max: MAX_TEXT_BYTES,
+        });
     }
     let start = r.text_ptr as usize;
     let end = start + r.text_len_lz4 as usize;
@@ -70,7 +79,14 @@ pub fn read_text(region: &[u8], r: TextRef) -> Result<Vec<u8>> {
         end,
         len: region.len(),
     })?;
-    decompress(block, r.text_len_raw as usize).map_err(|e| MsegError::Decompress(e.to_string()))
+    let text = decompress(block, raw).map_err(|e| MsegError::Decompress(e.to_string()))?;
+    if text.len() != raw {
+        return Err(MsegError::Decompress(format!(
+            "block decodes to {} bytes, the reference says {raw}",
+            text.len()
+        )));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
