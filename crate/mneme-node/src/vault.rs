@@ -250,6 +250,14 @@ impl KeyVault {
         Arc::clone(&self.inner)
     }
 
+    fn opened(path: &Path, creds: Credentials, apart_from: Vec<PathBuf>) -> Result<Self> {
+        let inner = Vault::open(path, &creds, &apart_from, pin().as_deref()).map_err(fail)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(inner)),
+            apart_from,
+        })
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Vault>> {
         self.inner
             .lock()
@@ -266,11 +274,23 @@ impl KeyVault {
         let path = PathBuf::from(dir);
         let apart_from = paths(apart_from);
         let creds = credentials(&path, interactive)?;
-        let inner = Vault::open(&path, &creds, &apart_from, pin().as_deref()).map_err(fail)?;
-        Ok(Self {
-            inner: Arc::new(Mutex::new(inner)),
-            apart_from,
-        })
+        Self::opened(&path, creds, apart_from)
+    }
+
+    /// Open with a passphrase a caller presented. It is passed as an argument, not through the
+    /// environment: a runtime such as Bun keeps `process.env` writes to itself, so native code
+    /// never sees them.
+    #[napi(factory)]
+    pub fn open_with_passphrase(
+        dir: String,
+        apart_from: Vec<String>,
+        passphrase: String,
+    ) -> Result<Self> {
+        let creds = Credentials {
+            passphrase: Some(Zeroizing::new(passphrase)),
+            key_file: env(KEY_FILE).map(PathBuf::from),
+        };
+        Self::opened(&PathBuf::from(dir), creds, paths(apart_from))
     }
 
     /// Create the tenant's keys now if it has none.

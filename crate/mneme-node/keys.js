@@ -53,17 +53,9 @@ function asCaller(cfg, passphrase, operation) {
   }
   const proof = crypto.createHash('sha256').update(passphrase).digest();
   if (!handle || !handleProof || handleStamp !== vaultStamp() || !crypto.timingSafeEqual(proof, handleProof)) {
-    const before = process.env.ICARUS_PASSPHRASE;
-    process.env.ICARUS_PASSPHRASE = passphrase;
-    try {
-      const opened = native().KeyVault.open(KEYS_DIR, apartFrom(cfg), false);
-      handle = opened;
-      handleProof = proof;
-      handleStamp = vaultStamp();
-    } finally {
-      if (before === undefined) delete process.env.ICARUS_PASSPHRASE;
-      else process.env.ICARUS_PASSPHRASE = before;
-    }
+    handle = native().KeyVault.openWithPassphrase(KEYS_DIR, apartFrom(cfg), passphrase);
+    handleProof = proof;
+    handleStamp = vaultStamp();
   }
   return provenCall.run(true, operation);
 }

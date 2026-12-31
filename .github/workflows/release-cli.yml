@@ -171,6 +171,24 @@ jobs:
       # cannot execute (wrong target, missing addon) is exactly what shipped before this
       # check existed, and `--version` is answered before config/shard/addon load precisely
       # so this check cannot be defeated by an unrelated environment problem.
+      # Bun keeps `process.env` writes from native code, so the passphrase path must be proven on
+      # the compiled file itself: the Node tests cannot see that difference.
+      - name: Save and recall with a passphrase vault
+        working-directory: crate/mneme-node
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x "${{ matrix.asset }}"
+          BIN="$PWD/${{ matrix.asset }}"
+          D="$(mktemp -d)"
+          export HOME="$D/h" ICARUS_HOME="$D/h/.icarus" ICARUS_ANCHOR_DIR="$D/anchor"
+          export ICARUS_PASSPHRASE='release check passphrase'
+          mkdir -p "$HOME"
+          trap '"$BIN" daemon stop || true' EXIT
+          "$BIN" init --org rc --key-source passphrase
+          "$BIN" save 'release check marker zebra' --org rc
+          "$BIN" recall 'marker zebra' --org rc | grep -F 'zebra'
+
       - name: Verify the built binary executes and reports the right version
         working-directory: crate/mneme-node
         shell: bash

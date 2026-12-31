@@ -303,6 +303,12 @@ export declare class KeyVault {
    * key file, or the OS key store, whichever the vault uses.
    */
   static open(dir: string, apartFrom: Array<string>, interactive: boolean): KeyVault
+  /**
+   * Open with a passphrase a caller presented. It is passed as an argument, not through the
+   * environment: a runtime such as Bun keeps `process.env` writes to itself, so native code
+   * never sees them.
+   */
+  static openWithPassphrase(dir: string, apartFrom: Array<string>, passphrase: string): KeyVault
   /** Create the tenant's keys now if it has none. */
   ensureTenant(tenant: string): void
   signRecord(tenant: string, payload: Buffer): SignedRecord

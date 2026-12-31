@@ -134,15 +134,15 @@ processes. Supported clients are Codex, Claude Code, and Cursor.
 ### Verify a downloaded release
 
 `/update` validates the release checksum before replacing its executable. For a manual download,
-verify the checksum. For 0.4.0 there is no provenance attestation: the GitHub release workflow does not run
-for it. The maintainer's signature on `SHA256SUMS` (see `scripts/release-checksums.sh`) is checked by hand.
+verify the checksum. The 0.4.0 binaries carry GitHub build attestations (`gh attestation verify`, below).
+The maintainer's signature on `SHA256SUMS` (see `scripts/release-checksums.sh`) is checked by hand.
 `install.sh` and `icarus update` check only the SHA-256 sidecar of the same release, not that signature.
 For 0.4.0 the check of the maintainer's signature is done by hand, as section 7 of `docs/RELEASE-0.4.0.md` describes:
 take the public key from the v0.4.0 tag, compare it with the copies on the ICARUS website (over HTTPS) and in the signed-in
 GitHub release notes, use it only if all three agree, then run `minisign -V -p icarus-release.pub -m SHA256SUMS` and
 `shasum -a 256 -c --ignore-missing SHA256SUMS`. A valid signature shows the key holder signed the checksums, not that the code is safe.
 
-The commands below are for v0.3.60 to v0.3.98:
+The commands below work for v0.3.60 and newer:
 
 ```bash
 shasum -a 256 -c icarus-darwin-arm64.sha256
@@ -221,7 +221,9 @@ signing and encryption (CLI v0.3.x); the measured figures for 0.4.0, with signin
 
 ## Post-quantum security
 
-> Signing, keys and the audit log are in CLI 0.4.0 (prepared, not yet published). The last published CLI, v0.3.98, does not include them.
+> Signing, keys and the audit log are in CLI 0.4.0 and newer. There is no Windows build of 0.4.0; the last CLI for Windows, v0.3.98, does not include them.
+>
+> Known issue in the 0.4.0 downloaded binary (`install.sh`): with a passphrase vault, `save` and `recall` fail with `ICARUS_VAULT_LOCKED`. The npm package is not affected.
 
 Every memory ICARUS writes is signed by default, in every install — not a toggle, not a paid tier. ICARUS has no hosted server: the server is one you run yourself with `icarus server`. Full design and numbers: [singulancelabs.com/research/post-quantum-cryptography](https://singulancelabs.com/research/post-quantum-cryptography).
 
