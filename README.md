@@ -72,9 +72,9 @@ vector service, a relational store, and a graph database.
 
 ### 01 — Install the agent CLI
 
-CLI **0.4.0** (publish pending) is one self-contained binary on macOS Apple Silicon/Intel and Linux
+CLI **0.4.1** is one self-contained binary on macOS Apple Silicon/Intel and Linux
 x64/ARM64. No Node.js or Rust toolchain is needed on those platforms. Linux needs glibc 2.35 or newer
-(tested on Ubuntu 22.04, 24.04, 26.04 and Debian 12). There is no Windows build in 0.4.0;
+(tested on Ubuntu 22.04, 24.04, 26.04 and Debian 12). There is no Windows build in 0.4.x;
 the last Windows build is v0.3.98.
 
 **macOS / Linux / WSL:**
@@ -83,7 +83,7 @@ the last Windows build is v0.3.98.
 curl -fsSL https://raw.githubusercontent.com/singulancelabs/ICARUS/main/install.sh | bash
 ```
 
-**Windows:** ICARUS 0.4.0 has no native Windows build. `install.ps1` refuses `latest`, `0.4.0` and `v0.4.0`
+**Windows:** ICARUS 0.4.x has no native Windows build. `install.ps1` refuses `latest`, `0.4.0` and `v0.4.0`
 before it downloads anything, creates a directory or moves a file, and says so. `install.sh` refuses in
 Git Bash, MSYS and Cygwin, also before any download. WSL runs as Linux and uses the `install.sh` command above.
 To install the last Windows build, v0.3.98, run `install.ps1 -ReleaseTag v0.3.98`.
@@ -134,12 +134,12 @@ processes. Supported clients are Codex, Claude Code, and Cursor.
 ### Verify a downloaded release
 
 `/update` validates the release checksum before replacing its executable. For a manual download,
-verify the checksum. The 0.4.0 binaries carry GitHub build attestations (`gh attestation verify`, below).
+verify the checksum. The 0.4.x binaries carry GitHub build attestations (`gh attestation verify`, below).
 The maintainer's signature on `SHA256SUMS` (see `scripts/release-checksums.sh`) is checked by hand.
 `install.sh` and `icarus update` check only the SHA-256 sidecar of the same release, not that signature.
-For 0.4.0 the check of the maintainer's signature is done by hand, as section 7 of `docs/RELEASE-0.4.0.md` describes:
-take the public key from the v0.4.0 tag, compare it with the copies on the ICARUS website (over HTTPS) and in the signed-in
-GitHub release notes, use it only if all three agree, then run `minisign -V -p icarus-release.pub -m SHA256SUMS` and
+Check the maintainer's signature by hand (section 7 of `docs/RELEASE-0.4.0.md` gives the method):
+take the public key from `release/icarus-release.pub` at the release tag, compare it with the copy in the GitHub
+release notes, then run `minisign -V -p icarus-release.pub -m SHA256SUMS` and
 `shasum -a 256 -c --ignore-missing SHA256SUMS`. A valid signature shows the key holder signed the checksums, not that the code is safe.
 
 The commands below work for v0.3.60 and newer:
