@@ -223,7 +223,7 @@ signing and encryption (CLI v0.3.x); the measured figures for 0.4.0, with signin
 
 > Signing, keys and the audit log are in CLI 0.4.0 and newer. There is no Windows build of 0.4.0; the last CLI for Windows, v0.3.98, does not include them.
 >
-> Known issue in the 0.4.0 downloaded binary (`install.sh`): with a passphrase vault, `save` and `recall` fail with `ICARUS_VAULT_LOCKED`. The npm package is not affected.
+> Use 0.4.1 or newer. In the 0.4.0 downloaded binary (`install.sh`), `save` and `recall` fail with `ICARUS_VAULT_LOCKED` on a passphrase vault; run `icarus update`. The npm package was not affected.
 
 Every memory ICARUS writes is signed by default, in every install — not a toggle, not a paid tier. ICARUS has no hosted server: the server is one you run yourself with `icarus server`. Full design and numbers: [singulancelabs.com/research/post-quantum-cryptography](https://singulancelabs.com/research/post-quantum-cryptography).
 

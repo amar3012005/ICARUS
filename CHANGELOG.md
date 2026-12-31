@@ -6,7 +6,12 @@ Notable changes to mneme / the `.amr` format. Pre-1.0: pin a commit or a publish
 The **format is frozen** — the 202-byte slot in `SPEC.md` has not changed a field since the
 RFC, and a spec-lock test enforces it. Entries below are engine, binding and tooling.
 
-## 0.4.0 - prepared 2026-12-30, not yet published
+## 0.4.1 - 2026-12-31
+
+### Fixed
+- The downloaded (single-file) CLI could not `save` or `recall` with a passphrase vault: the passphrase did not reach the native code and the command failed with `ICARUS_VAULT_LOCKED`. The npm package was not affected. Stores and keys are unchanged.
+
+## 0.4.0 - 2026-12-31
 
 Security release for the store format. It is numbered 0.4.0 for every part (CLI, npm package `singulance-amr`,
 napi crate, VERSION) because the latest published CLI is v0.3.98: a lower number would look like a downgrade to
